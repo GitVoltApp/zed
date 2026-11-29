@@ -16698,7 +16698,6 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "async-trait",
- "chrono",
  "client",
  "cloud_api_client",
  "feature_flags",
@@ -16720,7 +16719,10 @@ dependencies = [
  "settings",
  "settings_content",
  "settings_json",
+ "sha2 0.10.9",
  "sysinfo 0.39.6",
+ "thiserror 2.0.21",
+ "uuid",
 ]
 
 [[package]]
@@ -22791,6 +22793,7 @@ dependencies = [
  "auto_update",
  "auto_update_ui",
  "breadcrumbs",
+ "buffer_diff",
  "call",
  "call_hierarchy",
  "channel",

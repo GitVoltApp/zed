@@ -30,20 +30,6 @@ use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 #[cfg(any(target_os = "macos", target_os = "freebsd"))]
 use std::mem::MaybeUninit;
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
-use rustix::{
-    fs::{CWD, RenameFlags, renameat_with},
-    io::Errno,
-};
-#[cfg(target_os = "windows")]
-use windows::{
-    Win32::{
-        Foundation::{ERROR_FILE_NOT_FOUND, ERROR_UNABLE_TO_MOVE_REPLACEMENT_2},
-        Storage::FileSystem::{REPLACE_FILE_FLAGS, ReplaceFileW},
-    },
-    core::{HRESULT, HSTRING},
-};
-
 use async_tar::Archive;
 use futures::{AsyncRead, FutureExt as _, Stream, StreamExt, future::BoxFuture};
 use git::repository::{GitRepository, RealGitRepository, untrusted_git_command};
@@ -55,7 +41,7 @@ use smol::io::AsyncWriteExt;
 #[cfg(feature = "test-support")]
 use std::path::Component;
 use std::{
-    io::{self, Write},
+    io::{self, Read, Seek, Write},
     path::{Path, PathBuf},
     pin::Pin,
     sync::Arc,
@@ -169,6 +155,20 @@ pub trait Fs: Send + Sync {
     }
     async fn load_bytes(&self, path: &Path) -> Result<Vec<u8>>;
     async fn atomic_write(&self, path: PathBuf, text: String) -> Result<()>;
+    async fn write_if_unchanged(
+        &self,
+        path: PathBuf,
+        expected_text: String,
+        text: String,
+    ) -> Result<bool>;
+    async fn write_if_unchanged_with_guard(
+        &self,
+        path: PathBuf,
+        expected_text: String,
+        data: String,
+        guard_path: PathBuf,
+        expected_guard_text: String,
+    ) -> Result<bool>;
     async fn atomic_write_if_unchanged(
         &self,
         path: PathBuf,
@@ -639,6 +639,7 @@ pub struct RealWatcher {}
 
 const FILE_LOCK_INITIAL_RETRY_DELAY: Duration = Duration::from_millis(5);
 const FILE_LOCK_MAX_RETRY_DELAY: Duration = Duration::from_millis(250);
+const CONDITIONAL_WRITE_LOCK_FILE: &str = "write.lock";
 
 impl RealFs {
     pub fn new(git_binary_path: Option<PathBuf>, executor: BackgroundExecutor) -> Arc<Self> {
@@ -661,23 +662,20 @@ impl RealFs {
         })
     }
 
-    async fn open_lock_file(&self, path: &Path) -> Result<Arc<std::fs::File>> {
+    async fn open_lock_file(&self, path: &Path, create_parent: bool) -> Result<Arc<std::fs::File>> {
         let path = path.to_owned();
         self.executor
             .spawn(async move {
-                let file = std::fs::OpenOptions::new()
-                    .read(true)
-                    .write(true)
-                    .create(true)
-                    .truncate(false)
-                    .open(&path)
-                    .with_context(|| format!("opening {path:?}"))?;
-                Ok(Arc::new(file))
+                if create_parent {
+                    let lock_directory = normalized_parent(&path);
+                    std::fs::create_dir_all(lock_directory)
+                        .with_context(|| format!("creating {lock_directory:?}"))?;
+                }
+                open_lock_file(&path).map(Arc::new)
             })
             .await
     }
 
-    /// Returns whether the lock was taken.
     async fn try_lock_open_file(
         &self,
         file: &Arc<std::fs::File>,
@@ -701,6 +699,143 @@ impl RealFs {
                 Err(error).with_context(|| format!("locking {path:?}"))
             }
         }
+    }
+
+    async fn lock_file_matches_path(&self, file: &Arc<std::fs::File>, path: &Path) -> Result<bool> {
+        #[cfg(unix)]
+        {
+            let file = file.clone();
+            let path = path.to_owned();
+            self.executor
+                .spawn(async move {
+                    let file_metadata = file
+                        .metadata()
+                        .with_context(|| format!("reading metadata for {path:?}"))?;
+                    match std::fs::metadata(&path) {
+                        Ok(path_metadata) => Ok(file_metadata.dev() == path_metadata.dev()
+                            && file_metadata.ino() == path_metadata.ino()),
+                        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+                        Err(error) => {
+                            Err(error).with_context(|| format!("reading metadata for {path:?}"))
+                        }
+                    }
+                })
+                .await
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = (file, path);
+            Ok(true)
+        }
+    }
+
+    async fn lock_file_inner(
+        &self,
+        path: &Path,
+        kind: FileLockKind,
+        verify_path_identity: bool,
+    ) -> Result<Arc<std::fs::File>> {
+        let mut retry_delay = FILE_LOCK_INITIAL_RETRY_DELAY;
+        let mut retried_identity = false;
+        loop {
+            let file = self.open_lock_file(path, verify_path_identity).await?;
+            loop {
+                if self.try_lock_open_file(&file, path, kind).await? {
+                    if !verify_path_identity || self.lock_file_matches_path(&file, path).await? {
+                        return Ok(file);
+                    }
+                    break;
+                }
+                self.executor.timer(retry_delay).await;
+                retry_delay = (retry_delay * 2).min(FILE_LOCK_MAX_RETRY_DELAY);
+            }
+            if retried_identity {
+                self.executor.timer(retry_delay).await;
+                retry_delay = (retry_delay * 2).min(FILE_LOCK_MAX_RETRY_DELAY);
+            } else {
+                retried_identity = true;
+            }
+        }
+    }
+
+    async fn lock_coordination_file(&self, lock_path: &Path) -> Result<Arc<std::fs::File>> {
+        self.lock_file_inner(lock_path, FileLockKind::Exclusive, true)
+            .await
+    }
+
+    async fn conditional_write_with_hook(
+        &self,
+        path: PathBuf,
+        expected: Vec<u8>,
+        data: Vec<u8>,
+        guard: Option<(PathBuf, Vec<u8>)>,
+        mode: ConditionalWriteMode,
+        lock_path: PathBuf,
+        after_compare: impl FnOnce() + Send + 'static,
+    ) -> Result<bool> {
+        let coordination_lock = self.lock_coordination_file(&lock_path).await?;
+        smol::unblock(move || {
+            let _coordination_lock = coordination_lock;
+            if let Some((guard_path, expected_guard)) = guard {
+                let current_guard = read_bytes_or_empty(&guard_path)?;
+                if current_guard != expected_guard {
+                    return Ok(false);
+                }
+            }
+            let resolved_path = resolve_target_path(&path)?;
+            let target = resolved_path.as_deref().unwrap_or(&path);
+            match mode {
+                ConditionalWriteMode::InPlace => {
+                    write_in_place_if_unchanged(target, &expected, &data, after_compare)
+                }
+                ConditionalWriteMode::AtomicReplace => {
+                    let current = read_bytes_or_empty(target)?;
+                    if current != expected {
+                        return Ok(false);
+                    }
+                    after_compare();
+                    write_atomically(target, &data)?;
+                    Ok(true)
+                }
+            }
+        })
+        .await
+    }
+
+    async fn save_in_place_with_lock(
+        &self,
+        path: PathBuf,
+        text: Rope,
+        line_ending: LineEnding,
+        lock_path: PathBuf,
+    ) -> Result<()> {
+        let coordination_lock = self.lock_coordination_file(&lock_path).await?;
+        smol::unblock(move || {
+            let _coordination_lock = coordination_lock;
+            write_in_place_using(&path, |writer| {
+                let buffer_size = text.summary().len.min(10 * 1024);
+                let mut writer = io::BufWriter::with_capacity(buffer_size, writer);
+                for chunk in text::chunks_with_line_ending(&text, line_ending) {
+                    writer.write_all(chunk.as_bytes())?;
+                }
+                writer.flush()
+            })
+        })
+        .await
+    }
+
+    async fn write_in_place_with_lock(
+        &self,
+        path: PathBuf,
+        contents: Vec<u8>,
+        lock_path: PathBuf,
+    ) -> Result<()> {
+        let coordination_lock = self.lock_coordination_file(&lock_path).await?;
+        smol::unblock(move || {
+            let _coordination_lock = coordination_lock;
+            write_in_place_using(&path, |writer| writer.write_all(&contents))
+        })
+        .await
     }
 
     #[cfg(target_os = "windows")]
@@ -1047,22 +1182,12 @@ impl Fs for RealFs {
     }
 
     async fn lock_file(&self, path: &Path, kind: FileLockKind) -> Result<FileLock> {
-        let file = self.open_lock_file(path).await?;
-        // Waiting for the lock inside the operating system would occupy a thread until
-        // the lock is granted, even after the caller stopped waiting. Enough of those
-        // waits would leave no thread for the file operations of the lock's holder.
-        let mut retry_delay = FILE_LOCK_INITIAL_RETRY_DELAY;
-        loop {
-            if self.try_lock_open_file(&file, path, kind).await? {
-                return Ok(FileLock::new(file));
-            }
-            self.executor.timer(retry_delay).await;
-            retry_delay = (retry_delay * 2).min(FILE_LOCK_MAX_RETRY_DELAY);
-        }
+        let file = self.lock_file_inner(path, kind, false).await?;
+        Ok(FileLock::new(file))
     }
 
     async fn try_lock_file(&self, path: &Path, kind: FileLockKind) -> Result<Option<FileLock>> {
-        let file = self.open_lock_file(path).await?;
+        let file = self.open_lock_file(path, false).await?;
         let locked = self.try_lock_open_file(&file, path, kind).await?;
         Ok(locked.then(|| FileLock::new(file)))
     }
@@ -1121,9 +1246,6 @@ impl Fs for RealFs {
     #[cfg(not(target_os = "windows"))]
     async fn atomic_write(&self, path: PathBuf, data: String) -> Result<()> {
         smol::unblock(move || {
-            // Use the directory of the destination as temp dir to avoid
-            // invalid cross-device link error, and XDG_CACHE_DIR for fallback.
-            // See https://github.com/zed-industries/zed/pull/8437 for more details.
             let mut tmp_file =
                 tempfile::NamedTempFile::new_in(path.parent().unwrap_or(paths::temp_dir()))?;
             tmp_file.write_all(data.as_bytes())?;
@@ -1135,33 +1257,9 @@ impl Fs for RealFs {
         Ok(())
     }
 
-    async fn atomic_write_if_unchanged(
-        &self,
-        path: PathBuf,
-        expected_text: String,
-        data: String,
-    ) -> Result<bool> {
-        smol::unblock(move || {
-            compare_and_swap_file(&path, expected_text.as_bytes(), data.as_bytes())
-        })
-        .await
-    }
-
     #[cfg(target_os = "windows")]
     async fn atomic_write(&self, path: PathBuf, data: String) -> Result<()> {
         smol::unblock(move || {
-            // If temp dir is set to a different drive than the destination,
-            // we receive error:
-            //
-            // failed to persist temporary file:
-            // The system cannot move the file to a different disk drive. (os error 17)
-            //
-            // This is because `ReplaceFileW` does not support cross volume moves.
-            // See the remark section: "The backup file, replaced file, and replacement file must all reside on the same volume."
-            // https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-replacefilew#remarks
-            //
-            // So we use the directory of the destination as a temp dir to avoid it.
-            // https://github.com/zed-industries/zed/issues/16571
             let temp_dir = TempDir::new_in(path.parent().unwrap_or(paths::temp_dir()))?;
             let temp_file = {
                 let temp_file_path = temp_dir.path().join("temp_file");
@@ -1176,16 +1274,90 @@ impl Fs for RealFs {
         Ok(())
     }
 
+    async fn write_if_unchanged(
+        &self,
+        path: PathBuf,
+        expected_text: String,
+        data: String,
+    ) -> Result<bool> {
+        self.conditional_write_with_hook(
+            path,
+            expected_text.into_bytes(),
+            data.into_bytes(),
+            None,
+            ConditionalWriteMode::InPlace,
+            conditional_write_lock_path(),
+            || {},
+        )
+        .await
+    }
+
+    async fn write_if_unchanged_with_guard(
+        &self,
+        path: PathBuf,
+        expected_text: String,
+        data: String,
+        guard_path: PathBuf,
+        expected_guard_text: String,
+    ) -> Result<bool> {
+        self.conditional_write_with_hook(
+            path,
+            expected_text.into_bytes(),
+            data.into_bytes(),
+            Some((guard_path, expected_guard_text.into_bytes())),
+            ConditionalWriteMode::InPlace,
+            conditional_write_lock_path(),
+            || {},
+        )
+        .await
+    }
+
+    async fn atomic_write_if_unchanged(
+        &self,
+        path: PathBuf,
+        expected_text: String,
+        data: String,
+    ) -> Result<bool> {
+        self.conditional_write_with_hook(
+            path,
+            expected_text.into_bytes(),
+            data.into_bytes(),
+            None,
+            ConditionalWriteMode::AtomicReplace,
+            conditional_write_lock_path(),
+            || {},
+        )
+        .await
+    }
+
     async fn save(&self, path: &Path, text: &Rope, line_ending: LineEnding) -> Result<()> {
-        let buffer_size = text.summary().len.min(10 * 1024);
-        if let Some(path) = path.parent() {
-            self.create_dir(path)
+        let settings_target = {
+            let path = path.to_owned();
+            self.executor
+                .spawn(async move {
+                    targets_settings_file(&path, paths::settings_file()).then_some(path)
+                })
                 .await
-                .with_context(|| format!("Failed to create directory at {:?}", path))?;
+        };
+        if let Some(path) = settings_target {
+            return self
+                .save_in_place_with_lock(
+                    path,
+                    text.clone(),
+                    line_ending,
+                    conditional_write_lock_path(),
+                )
+                .await;
+        }
+        let buffer_size = text.summary().len.min(10 * 1024);
+        if let Some(parent) = path.parent() {
+            self.create_dir(parent)
+                .await
+                .with_context(|| format!("Failed to create directory at {parent:?}"))?;
         }
         let file = smol::fs::File::create(path)
             .await
-            .with_context(|| format!("Failed to create file at {:?}", path))?;
+            .with_context(|| format!("Failed to create file at {path:?}"))?;
         let mut writer = smol::io::BufWriter::with_capacity(buffer_size, file);
         for chunk in text::chunks_with_line_ending(text, line_ending) {
             writer.write_all(chunk.as_bytes()).await?;
@@ -1195,12 +1367,24 @@ impl Fs for RealFs {
     }
 
     async fn write(&self, path: &Path, content: &[u8]) -> Result<()> {
-        if let Some(path) = path.parent() {
-            self.create_dir(path)
-                .await
-                .with_context(|| format!("Failed to create directory at {:?}", path))?;
-        }
         let path = path.to_owned();
+        let is_settings = self
+            .executor
+            .spawn({
+                let path = path.clone();
+                async move { targets_settings_file(&path, paths::settings_file()) }
+            })
+            .await;
+        if is_settings {
+            return self
+                .write_in_place_with_lock(path, content.to_owned(), conditional_write_lock_path())
+                .await;
+        }
+        if let Some(parent) = path.parent() {
+            self.create_dir(parent)
+                .await
+                .with_context(|| format!("Failed to create directory at {parent:?}"))?;
+        }
         let contents = content.to_owned();
         self.executor
             .spawn(async move {
@@ -1213,15 +1397,7 @@ impl Fs for RealFs {
     async fn canonicalize(&self, path: &Path) -> Result<PathBuf> {
         let path = path.to_owned();
         self.executor
-            .spawn(async move {
-                #[cfg(target_os = "windows")]
-                let result = Self::canonicalize(&path);
-
-                #[cfg(not(target_os = "windows"))]
-                let result = std::fs::canonicalize(&path);
-
-                result.with_context(|| format!("canonicalizing {path:?}"))
-            })
+            .spawn(async move { canonicalize_path(&path) })
             .await
     }
 
@@ -1660,6 +1836,7 @@ struct FakeFsState {
     job_event_subscribers: Arc<Mutex<Vec<JobEventSender>>>,
     trash: Mutex<SlotMap<TrashId, (TrashedEntry, FakeFsEntry)>>,
     remove_dir_errors: std::collections::HashMap<PathBuf, String>,
+    write_errors: std::collections::HashMap<PathBuf, String>,
     case_sensitive: bool,
     // Keyed by inode because, as on a real file system, a lock belongs to the file
     // rather than its path: a file created in place of a removed one is unlocked.
@@ -1936,6 +2113,89 @@ impl FakeFsState {
         callback(new_entry)
     }
 
+    fn create_dir_all_locked(&mut self, path: &Path) -> Result<()> {
+        let mut created_dirs = Vec::new();
+        let mut current_path = PathBuf::new();
+        for component in path.components() {
+            let should_skip = matches!(component, Component::Prefix(..) | Component::RootDir);
+            current_path.push(component);
+            if should_skip {
+                continue;
+            }
+            let inode = self.get_and_increment_inode();
+            let mtime = self.get_and_increment_mtime();
+            self.write_path(&current_path, |entry| {
+                entry.or_insert_with(|| {
+                    created_dirs.push((current_path.clone(), Some(PathEventKind::Created)));
+                    FakeFsEntry::Dir {
+                        inode,
+                        mtime,
+                        len: 0,
+                        entries: BTreeMap::new(),
+                        git_repo_state: None,
+                    }
+                });
+                Ok(())
+            })?;
+        }
+        self.emit_event(created_dirs);
+        Ok(())
+    }
+
+    fn write_file_locked(
+        &mut self,
+        path: &Path,
+        new_content: Vec<u8>,
+        recreate_inode: bool,
+    ) -> Result<()> {
+        if let Some(message) = self.write_errors.get(path) {
+            anyhow::bail!("{message}");
+        }
+        let path_buf = path.to_path_buf();
+        *self.path_write_counts.entry(path_buf).or_insert(0) += 1;
+        let new_inode = self.get_and_increment_inode();
+        let new_mtime = self.get_and_increment_mtime();
+        let new_len = new_content.len() as u64;
+        let mut kind = None;
+        self.write_path(path, |entry| {
+            match entry {
+                btree_map::Entry::Vacant(entry) => {
+                    kind = Some(PathEventKind::Created);
+                    entry.insert(FakeFsEntry::File {
+                        inode: new_inode,
+                        mtime: new_mtime,
+                        len: new_len,
+                        content: new_content,
+                        git_dir_path: None,
+                    });
+                }
+                btree_map::Entry::Occupied(mut entry) => {
+                    kind = Some(PathEventKind::Changed);
+                    if let FakeFsEntry::File {
+                        inode,
+                        mtime,
+                        len,
+                        content,
+                        ..
+                    } = entry.get_mut()
+                    {
+                        *mtime = new_mtime;
+                        *content = new_content;
+                        *len = new_len;
+                        if recreate_inode {
+                            *inode = new_inode;
+                        }
+                    } else {
+                        anyhow::bail!("not a file")
+                    }
+                }
+            }
+            Ok(())
+        })?;
+        self.emit_event([(path, kind)]);
+        Ok(())
+    }
+
     /// Returns the inode of the file that locking `path` locks, creating it if needed.
     fn lock_file_inode(&mut self, path: &Path) -> Result<u64> {
         if let Some((entry, _)) = self.try_entry(path, true) {
@@ -2164,6 +2424,7 @@ impl FakeFs {
             job_event_subscribers: Arc::new(Mutex::new(Vec::new())),
             trash: Mutex::new(SlotMap::with_key()),
             remove_dir_errors: Default::default(),
+            write_errors: std::collections::HashMap::default(),
             case_sensitive: true,
             file_locks: Default::default(),
             file_lock_waiters: Vec::new(),
@@ -2261,58 +2522,47 @@ impl FakeFs {
         new_content: Vec<u8>,
         recreate_inode: bool,
     ) -> Result<()> {
-        fn inner(
-            this: &FakeFs,
-            path: &Path,
-            new_content: Vec<u8>,
-            recreate_inode: bool,
-        ) -> Result<()> {
-            let mut state = this.state.lock();
-            let path_buf = path.to_path_buf();
-            *state.path_write_counts.entry(path_buf).or_insert(0) += 1;
-            let new_inode = state.get_and_increment_inode();
-            let new_mtime = state.get_and_increment_mtime();
-            let new_len = new_content.len() as u64;
-            let mut kind = None;
-            state.write_path(path, |entry| {
-                match entry {
-                    btree_map::Entry::Vacant(e) => {
-                        kind = Some(PathEventKind::Created);
-                        e.insert(FakeFsEntry::File {
-                            inode: new_inode,
-                            mtime: new_mtime,
-                            len: new_len,
-                            content: new_content,
-                            git_dir_path: None,
-                        });
-                    }
-                    btree_map::Entry::Occupied(mut e) => {
-                        kind = Some(PathEventKind::Changed);
-                        if let FakeFsEntry::File {
-                            inode,
-                            mtime,
-                            len,
-                            content,
-                            ..
-                        } = e.get_mut()
-                        {
-                            *mtime = new_mtime;
-                            *content = new_content;
-                            *len = new_len;
-                            if recreate_inode {
-                                *inode = new_inode;
-                            }
-                        } else {
-                            anyhow::bail!("not a file")
-                        }
-                    }
-                }
-                Ok(())
-            })?;
-            state.emit_event([(path, kind)]);
-            Ok(())
+        self.state
+            .lock()
+            .write_file_locked(path.as_ref(), new_content, recreate_inode)
+    }
+
+    async fn write_if_unchanged_internal(
+        &self,
+        path: PathBuf,
+        expected_text: String,
+        data: String,
+        guard: Option<(PathBuf, String)>,
+        recreate_inode: bool,
+    ) -> Result<bool> {
+        self.simulate_random_delay().await;
+        let path = normalize_path(path.as_path());
+        let guard = guard.map(|(guard_path, expected_guard)| {
+            (normalize_path(guard_path.as_path()), expected_guard)
+        });
+        let mut state = self.state.lock();
+        if let Some((guard_path, expected_guard)) = guard {
+            let current_guard_bytes = match state.try_entry(&guard_path, true) {
+                Some((entry, _)) => entry.file_content(&guard_path)?.clone(),
+                None => Vec::new(),
+            };
+            if current_guard_bytes != expected_guard.as_bytes() {
+                return Ok(false);
+            }
         }
-        inner(self, path.as_ref(), new_content, recreate_inode)
+        let resolved_path = state.canonicalize(&path, true).unwrap_or(path);
+        let current_bytes = match state.try_entry(&resolved_path, true) {
+            Some((entry, _)) => entry.file_content(&resolved_path)?.clone(),
+            None => Vec::new(),
+        };
+        if current_bytes != expected_text.as_bytes() {
+            return Ok(false);
+        }
+        if let Some(parent) = resolved_path.parent() {
+            state.create_dir_all_locked(parent)?;
+        }
+        state.write_file_locked(&resolved_path, data.into_bytes(), recreate_inode)?;
+        Ok(true)
     }
 
     pub fn read_file_sync(&self, path: impl AsRef<Path>) -> Result<Vec<u8>> {
@@ -2969,6 +3219,15 @@ impl FakeFs {
             .lock()
             .remove_dir_errors
             .remove(&Self::remove_dir_error_key(path.as_ref()));
+    }
+
+    pub fn set_write_error(&self, path: impl AsRef<Path>, message: Option<&str>) {
+        let path = normalize_path(path.as_ref());
+        let mut state = self.state.lock();
+        match message {
+            Some(message) => state.write_errors.insert(path, message.to_string()),
+            None => state.write_errors.remove(&path),
+        };
     }
 
     /// Entry resolution in `try_entry` ignores drive prefixes, so the error
@@ -3631,23 +3890,42 @@ impl Fs for FakeFs {
         Ok(())
     }
 
+    async fn write_if_unchanged(
+        &self,
+        path: PathBuf,
+        expected_text: String,
+        data: String,
+    ) -> Result<bool> {
+        self.write_if_unchanged_internal(path, expected_text, data, None, false)
+            .await
+    }
+
+    async fn write_if_unchanged_with_guard(
+        &self,
+        path: PathBuf,
+        expected_text: String,
+        data: String,
+        guard_path: PathBuf,
+        expected_guard_text: String,
+    ) -> Result<bool> {
+        self.write_if_unchanged_internal(
+            path,
+            expected_text,
+            data,
+            Some((guard_path, expected_guard_text)),
+            false,
+        )
+        .await
+    }
+
     async fn atomic_write_if_unchanged(
         &self,
         path: PathBuf,
         expected_text: String,
         data: String,
     ) -> Result<bool> {
-        self.simulate_random_delay().await;
-        let path = normalize_path(path.as_path());
-        if let Some(path) = path.parent() {
-            self.create_dir(path).await?;
-        }
-        let current_bytes = self.read_file_sync(&path).unwrap_or_default();
-        if current_bytes != expected_text.as_bytes() {
-            return Ok(false);
-        }
-        self.write_file_internal(path, data.into_bytes(), true)?;
-        Ok(true)
+        self.write_if_unchanged_internal(path, expected_text, data, None, true)
+            .await
     }
 
     async fn save(&self, path: &Path, text: &Rope, line_ending: LineEnding) -> Result<()> {
@@ -4061,244 +4339,416 @@ async fn file_id(path: impl AsRef<Path>) -> Result<u64> {
     .await
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
-const MAX_CONTENT_SWAPS: usize = 4;
+const MAX_SYMLINK_DEPTH: usize = 40;
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
-fn compare_and_swap_file(path: &Path, expected: &[u8], data: &[u8]) -> Result<bool> {
-    if read_bytes_or_empty(path)? != expected {
-        return Ok(false);
-    }
-    let mut temp_file =
-        tempfile::NamedTempFile::new_in(path.parent().unwrap_or(paths::temp_dir()))?;
-    temp_file.write_all(data)?;
-    temp_file.as_file().sync_all()?;
-    let mut temp_path = temp_file.into_temp_path();
-    for _ in 0..MAX_CONTENT_SWAPS {
-        if expected.is_empty() {
-            match renameat_with(CWD, &*temp_path, CWD, path, RenameFlags::NOREPLACE) {
-                Ok(()) => {
-                    temp_path.disable_cleanup(true);
-                    return Ok(true);
-                }
-                Err(error) if error == Errno::EXIST => {}
-                Err(_) => return compare_and_persist(temp_path, path, expected),
-            }
-        }
-        match renameat_with(CWD, &*temp_path, CWD, path, RenameFlags::EXCHANGE) {
-            Ok(()) => {
-                temp_path.disable_cleanup(true);
-                let mut holder = temp_path.to_path_buf();
-                let result = resolve_displaced_content(
-                    path,
-                    &mut holder,
-                    expected,
-                    data,
-                    |target, holder| {
-                        renameat_with(CWD, holder.as_path(), CWD, target, RenameFlags::EXCHANGE)?;
-                        Ok(())
-                    },
-                );
-                return result.with_context(|| {
-                    format!("displaced content of {path:?} is kept at {holder:?}")
-                });
-            }
-            Err(error) if error == Errno::NOENT && expected.is_empty() => {}
-            Err(error) if error == Errno::NOENT => return Ok(false),
-            Err(_) => return compare_and_persist(temp_path, path, expected),
-        }
-    }
-    anyhow::bail!("{path:?} kept appearing and disappearing during a conditional write")
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ConditionalWriteMode {
+    InPlace,
+    AtomicReplace,
 }
 
-#[cfg(all(unix, not(any(target_os = "macos", target_os = "linux"))))]
-fn compare_and_swap_file(path: &Path, expected: &[u8], data: &[u8]) -> Result<bool> {
-    let mut temp_file =
-        tempfile::NamedTempFile::new_in(path.parent().unwrap_or(paths::temp_dir()))?;
-    temp_file.write_all(data)?;
-    compare_and_persist(temp_file.into_temp_path(), path, expected)
+fn conditional_write_lock_path() -> PathBuf {
+    paths::settings_sync_dir().join(CONDITIONAL_WRITE_LOCK_FILE)
 }
 
-#[cfg(target_os = "windows")]
-fn compare_and_swap_file(path: &Path, expected: &[u8], data: &[u8]) -> Result<bool> {
-    if read_bytes_or_empty(path)? != expected {
-        return Ok(false);
-    }
-    let mut temp_dir = TempDir::new_in(path.parent().unwrap_or(paths::temp_dir()))?;
-    let replacement = temp_dir.path().join("temp_file");
-    let backup = temp_dir.path().join("backup");
-    std::fs::File::create_new(&replacement)?.write_all(data)?;
-    for _ in 0..MAX_CONTENT_SWAPS {
-        if expected.is_empty() {
-            match rename_without_replace(&replacement, path) {
-                Ok(()) => return Ok(true),
-                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
-                Err(error) => return Err(anyhow::Error::from(error)),
-            }
+fn normalized_parent(path: &Path) -> &Path {
+    path.parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
+}
+
+fn file_names_might_match(left: &Path, right: &Path) -> bool {
+    match (left.file_name(), right.file_name()) {
+        (Some(left), Some(right)) => {
+            left == right
+                || left
+                    .to_str()
+                    .zip(right.to_str())
+                    .is_some_and(|(left, right)| left.eq_ignore_ascii_case(right))
         }
-        match replace_file_with_backup(path, &replacement, &backup) {
-            Ok(()) => {
-                let temp_dir = temp_dir.keep();
-                let mut holder = backup.clone();
-                let result = resolve_displaced_content(
-                    path,
-                    &mut holder,
-                    expected,
-                    data,
-                    |target, holder| {
-                        let next = if *holder == replacement {
-                            &backup
-                        } else {
-                            &replacement
-                        };
-                        if let Err(error) = replace_file_with_backup(target, holder.as_path(), next)
-                        {
-                            if error.code()
-                                == HRESULT::from_win32(ERROR_UNABLE_TO_MOVE_REPLACEMENT_2.0)
-                            {
-                                rename_without_replace(next, target).with_context(|| {
-                                    format!(
-                                        "{target:?} is missing, its content is kept at {next:?}"
-                                    )
-                                })?;
-                            }
-                            return Err(anyhow::Error::from(error));
-                        }
-                        *holder = next.clone();
-                        Ok(())
-                    },
-                );
-                if result.is_ok()
-                    && let Err(error) = std::fs::remove_dir(&temp_dir)
-                {
-                    log::error!("failed to remove {temp_dir:?}: {error}");
-                }
-                return result.with_context(|| {
-                    format!("displaced content of {path:?} is kept at {holder:?}")
-                });
+        _ => false,
+    }
+}
+
+fn resolve_path_for_comparison(path: &Path) -> Option<PathBuf> {
+    let mut current = path.to_path_buf();
+    let mut resolved = false;
+    for _ in 0..MAX_SYMLINK_DEPTH {
+        if let Ok(canonical) = canonicalize_path(&current) {
+            return Some(canonical);
+        }
+        let Ok(target) = std::fs::read_link(&current) else {
+            resolved = true;
+            break;
+        };
+        current = if target.is_absolute() {
+            target
+        } else {
+            normalized_parent(&current).join(target)
+        };
+    }
+    if !resolved {
+        return None;
+    }
+
+    let mut missing_components = Vec::new();
+    let mut ancestor = current.as_path();
+    loop {
+        let file_name = ancestor.file_name()?;
+        missing_components.push(file_name.to_os_string());
+        let parent = ancestor.parent()?;
+        let parent_to_canonicalize = if parent.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            parent
+        };
+        if let Ok(mut canonical_parent) = canonicalize_path(parent_to_canonicalize) {
+            for component in missing_components.into_iter().rev() {
+                canonical_parent.push(component);
             }
-            Err(error) if error.code() == HRESULT::from_win32(ERROR_FILE_NOT_FOUND.0) => {
-                if !expected.is_empty() {
-                    return Ok(false);
+            return Some(canonical_parent);
+        }
+        if parent.as_os_str().is_empty() {
+            return None;
+        }
+        ancestor = parent;
+    }
+}
+
+fn paths_match_ascii_case_insensitive(left: &Path, right: &Path) -> bool {
+    let mut left_components = left.components();
+    let mut right_components = right.components();
+    loop {
+        match (left_components.next(), right_components.next()) {
+            (None, None) => return true,
+            (Some(left_component), Some(right_component)) => {
+                if left_component == right_component {
+                    continue;
+                }
+                let matches_case_insensitively = left_component
+                    .as_os_str()
+                    .to_str()
+                    .zip(right_component.as_os_str().to_str())
+                    .is_some_and(|(left_str, right_str)| left_str.eq_ignore_ascii_case(right_str));
+                if !matches_case_insensitively {
+                    return false;
                 }
             }
-            Err(error)
-                if error.code() == HRESULT::from_win32(ERROR_UNABLE_TO_MOVE_REPLACEMENT_2.0) =>
-            {
-                return match rename_without_replace(&backup, path) {
-                    Ok(()) => {
-                        Err(anyhow::Error::from(error)
-                            .context(format!("failed to replace {path:?}")))
-                    }
-                    Err(restore_error) => {
-                        temp_dir.disable_cleanup(true);
-                        Err(anyhow::Error::from(error).context(format!(
-                            "failed to replace {path:?}, its original content is kept at {backup:?}: {restore_error}"
-                        )))
-                    }
-                };
-            }
-            Err(error) => {
-                return Err(
-                    anyhow::Error::from(error).context(format!("failed to replace {path:?}"))
-                );
-            }
+            _ => return false,
         }
     }
-    anyhow::bail!("{path:?} kept appearing and disappearing during a conditional write")
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
-fn resolve_displaced_content(
-    target: &Path,
-    holder: &mut PathBuf,
-    expected: &[u8],
-    data: &[u8],
-    mut swap: impl FnMut(&Path, &mut PathBuf) -> Result<()>,
-) -> Result<bool> {
-    let displaced = read_displaced_content(holder)?;
-    if displaced == expected {
-        remove_displaced_file(holder);
-        return Ok(true);
+fn resolved_paths_match(left: &Path, right: &Path) -> bool {
+    if left == right {
+        return true;
     }
-    let mut visible = data.to_vec();
-    let mut restoring = displaced;
-    for _ in 0..MAX_CONTENT_SWAPS {
-        swap(target, holder)?;
-        let displaced = read_displaced_content(holder)?;
-        if displaced == visible {
-            anyhow::ensure!(
-                displaced == data || displaced == expected,
-                "{target:?} was modified concurrently"
-            );
-            remove_displaced_file(holder);
-            return Ok(false);
+    if cfg!(any(target_os = "macos", target_os = "windows")) {
+        return paths_match_ascii_case_insensitive(left, right);
+    }
+    false
+}
+
+fn targets_settings_file(path: &Path, settings_file: &Path) -> bool {
+    if path == settings_file {
+        return true;
+    }
+
+    let settings_is_symlink = std::fs::symlink_metadata(settings_file)
+        .is_ok_and(|metadata| metadata.file_type().is_symlink());
+
+    let resolved_settings = if settings_is_symlink {
+        resolve_path_for_comparison(settings_file)
+    } else {
+        None
+    };
+
+    let might_match_by_name = file_names_might_match(path, settings_file)
+        || resolved_settings
+            .as_deref()
+            .is_some_and(|resolved| file_names_might_match(path, resolved));
+
+    if !might_match_by_name {
+        let path_is_symlink =
+            std::fs::symlink_metadata(path).is_ok_and(|metadata| metadata.file_type().is_symlink());
+        if !path_is_symlink {
+            return false;
         }
-        visible = restoring;
-        restoring = displaced;
     }
-    anyhow::bail!("{target:?} kept changing while restoring its content")
+
+    let Some(resolved_settings) =
+        resolved_settings.or_else(|| resolve_path_for_comparison(settings_file))
+    else {
+        return false;
+    };
+    let Some(resolved_path) = resolve_path_for_comparison(path) else {
+        return false;
+    };
+    resolved_paths_match(&resolved_path, &resolved_settings)
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
-fn read_displaced_content(path: &Path) -> io::Result<Vec<u8>> {
+fn resolve_target_path(path: &Path) -> Result<Option<PathBuf>> {
+    if path.is_file() {
+        return Ok(Some(canonicalize_path(path)?));
+    }
+    let Ok(metadata) = std::fs::symlink_metadata(path) else {
+        return Ok(None);
+    };
+    if !metadata.file_type().is_symlink() {
+        return Ok(None);
+    }
+    match std::fs::metadata(path) {
+        Ok(_) => return Ok(None),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error).with_context(|| format!("resolving {path:?}")),
+    }
+
+    let mut current = path.to_path_buf();
+    for _ in 0..MAX_SYMLINK_DEPTH {
+        let target =
+            std::fs::read_link(&current).with_context(|| format!("reading symlink {current:?}"))?;
+        current = if target.is_absolute() {
+            target
+        } else {
+            normalized_parent(&current).join(target)
+        };
+        match std::fs::symlink_metadata(&current) {
+            Ok(link_metadata) if link_metadata.file_type().is_symlink() => {}
+            Ok(_) => return Ok(Some(current)),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Some(current)),
+            Err(error) => return Err(error).with_context(|| format!("resolving {current:?}")),
+        }
+    }
+    anyhow::bail!("too many levels of symbolic links while resolving {path:?}")
+}
+
+fn read_bytes_or_empty(path: &Path) -> Result<Vec<u8>> {
     match std::fs::read(path) {
-        Ok(bytes) => Ok(bytes),
-        Err(error)
-            if error.kind() == io::ErrorKind::NotFound
-                && std::fs::symlink_metadata(path)
-                    .is_ok_and(|metadata| metadata.file_type().is_symlink()) =>
-        {
-            Ok(Vec::new())
-        }
-        Err(error) => Err(error),
-    }
-}
-
-#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
-fn remove_displaced_file(path: &Path) {
-    if let Err(error) = std::fs::remove_file(path) {
-        log::error!("failed to remove {path:?}: {error}");
+        Ok(current) => Ok(current),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(error) => Err(error).with_context(|| format!("reading {path:?}")),
     }
 }
 
 #[cfg(unix)]
-fn compare_and_persist(
-    temp_path: tempfile::TempPath,
-    path: &Path,
-    expected: &[u8],
-) -> Result<bool> {
-    if read_bytes_or_empty(path)? != expected {
-        return Ok(false);
+fn lock_open_file_blocking(file: &std::fs::File, path: &Path) -> Result<()> {
+    while let Err(error) = file.lock() {
+        if error.kind() != io::ErrorKind::Interrupted {
+            return Err(error).with_context(|| format!("locking {path:?}"));
+        }
     }
-    temp_path.persist(path)?;
-    Ok(true)
+    Ok(())
 }
 
-fn read_bytes_or_empty(path: &Path) -> io::Result<Vec<u8>> {
-    match std::fs::read(path) {
-        Ok(bytes) => Ok(bytes),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
-        Err(error) => Err(error),
+fn overwrite_open_file(
+    file: &mut std::fs::File,
+    path: &Path,
+    write_content: impl FnOnce(&mut dyn Write) -> io::Result<()>,
+) -> Result<()> {
+    file.seek(io::SeekFrom::Start(0))
+        .with_context(|| format!("seeking {path:?}"))?;
+    write_content(file).with_context(|| format!("writing {path:?}"))?;
+    let written_len = file
+        .stream_position()
+        .with_context(|| format!("reading position of {path:?}"))?;
+    file.set_len(written_len)
+        .with_context(|| format!("truncating {path:?}"))?;
+    file.flush().with_context(|| format!("flushing {path:?}"))?;
+    Ok(())
+}
+
+fn write_in_place_if_unchanged(
+    target: &Path,
+    expected: &[u8],
+    data: &[u8],
+    after_compare: impl FnOnce(),
+) -> Result<bool> {
+    let mut after_compare = Some(after_compare);
+    loop {
+        match std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(target)
+        {
+            Ok(mut file) => {
+                if !file
+                    .metadata()
+                    .with_context(|| format!("reading metadata for {target:?}"))?
+                    .is_file()
+                {
+                    let current = read_bytes_or_empty(target)?;
+                    if current != expected {
+                        return Ok(false);
+                    }
+                    if let Some(hook) = after_compare.take() {
+                        hook();
+                    }
+                    drop(file);
+                    write_atomically(target, data)?;
+                    return Ok(true);
+                }
+                #[cfg(unix)]
+                lock_open_file_blocking(&file, target)?;
+                let mut current = Vec::new();
+                file.read_to_end(&mut current)
+                    .with_context(|| format!("reading {target:?}"))?;
+                if current != expected {
+                    return Ok(false);
+                }
+                if let Some(hook) = after_compare.take() {
+                    hook();
+                }
+                overwrite_open_file(&mut file, target, |writer| writer.write_all(data))?;
+                return Ok(true);
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                if !expected.is_empty() {
+                    return Ok(false);
+                }
+                if let Some(hook) = after_compare.take() {
+                    hook();
+                }
+                let parent = normalized_parent(target);
+                std::fs::create_dir_all(parent).with_context(|| format!("creating {parent:?}"))?;
+                match std::fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .create_new(true)
+                    .open(target)
+                {
+                    Ok(mut file) => {
+                        #[cfg(unix)]
+                        lock_open_file_blocking(&file, target)?;
+                        overwrite_open_file(&mut file, target, |writer| writer.write_all(data))?;
+                        return Ok(true);
+                    }
+                    Err(create_error) if create_error.kind() == io::ErrorKind::AlreadyExists => {
+                        continue;
+                    }
+                    Err(create_error) => {
+                        return Err(create_error).with_context(|| format!("creating {target:?}"));
+                    }
+                }
+            }
+            Err(error) => {
+                return Err(error).with_context(|| format!("opening {target:?}"));
+            }
+        }
     }
+}
+
+fn write_in_place_using(
+    path: &Path,
+    write_content: impl FnOnce(&mut dyn Write) -> io::Result<()>,
+) -> Result<()> {
+    let resolved_path = resolve_target_path(path)?;
+    let target = resolved_path.as_deref().unwrap_or(path);
+    let mut file = match std::fs::OpenOptions::new().write(true).open(target) {
+        Ok(file) => {
+            if !file
+                .metadata()
+                .with_context(|| format!("reading metadata for {target:?}"))?
+                .is_file()
+            {
+                drop(file);
+                return write_atomically_with(target, write_content);
+            }
+            file
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            let parent = normalized_parent(target);
+            std::fs::create_dir_all(parent).with_context(|| format!("creating {parent:?}"))?;
+            std::fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(target)
+                .with_context(|| format!("creating {target:?}"))?
+        }
+        Err(error) => {
+            return Err(error).with_context(|| format!("opening {target:?}"));
+        }
+    };
+    #[cfg(unix)]
+    lock_open_file_blocking(&file, target)?;
+    overwrite_open_file(&mut file, target, write_content)
+}
+
+fn canonicalize_path(path: &Path) -> Result<PathBuf> {
+    #[cfg(target_os = "windows")]
+    let result = RealFs::canonicalize(path);
+
+    #[cfg(not(target_os = "windows"))]
+    let result = std::fs::canonicalize(path);
+
+    result.with_context(|| format!("canonicalizing {path:?}"))
+}
+
+fn open_lock_file(path: &Path) -> Result<std::fs::File> {
+    std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path)
+        .with_context(|| format!("opening {path:?}"))
+}
+
+fn write_atomically(path: &Path, data: &[u8]) -> Result<()> {
+    write_atomically_with(path, |writer| writer.write_all(data))
+}
+
+#[cfg(not(target_os = "windows"))]
+fn write_atomically_with(
+    path: &Path,
+    write_content: impl FnOnce(&mut dyn Write) -> io::Result<()>,
+) -> Result<()> {
+    // Use the directory of the destination as temp dir to avoid
+    // invalid cross-device link error, and XDG_CACHE_DIR for fallback.
+    // See https://github.com/zed-industries/zed/pull/8437 for more details.
+    let parent = normalized_parent(path);
+    std::fs::create_dir_all(parent)?;
+    let existing_permissions = std::fs::metadata(path)
+        .ok()
+        .filter(|metadata| metadata.is_file())
+        .map(|metadata| metadata.permissions());
+    let mut tmp_file = tempfile::NamedTempFile::new_in(parent)?;
+    write_content(&mut tmp_file)?;
+    if let Some(permissions) = existing_permissions {
+        tmp_file.as_file().set_permissions(permissions)?;
+    }
+    tmp_file.persist(path)?;
+    Ok(())
 }
 
 #[cfg(target_os = "windows")]
-fn replace_file_with_backup(
-    replaced_file: &Path,
-    replacement_file: &Path,
-    backup_file: &Path,
-) -> windows::core::Result<()> {
-    unsafe {
-        ReplaceFileW(
-            &HSTRING::from(replaced_file.as_os_str()),
-            &HSTRING::from(replacement_file.as_os_str()),
-            &HSTRING::from(backup_file.as_os_str()),
-            REPLACE_FILE_FLAGS::default(),
-            None,
-            None,
-        )
-    }
+fn write_atomically_with(
+    path: &Path,
+    write_content: impl FnOnce(&mut dyn Write) -> io::Result<()>,
+) -> Result<()> {
+    // If temp dir is set to a different drive than the destination,
+    // we receive error:
+    //
+    // failed to persist temporary file:
+    // The system cannot move the file to a different disk drive. (os error 17)
+    //
+    // This is because `ReplaceFileW` does not support cross volume moves.
+    // See the remark section: "The backup file, replaced file, and replacement file must all reside on the same volume."
+    // https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-replacefilew#remarks
+    //
+    // So we use the directory of the destination as a temp dir to avoid it.
+    // https://github.com/zed-industries/zed/issues/16571
+    let parent = normalized_parent(path);
+    std::fs::create_dir_all(parent)?;
+    let temp_dir = TempDir::new_in(parent)?;
+    let temp_file = {
+        let temp_file_path = temp_dir.path().join("temp_file");
+        let mut file = std::fs::File::create_new(&temp_file_path)?;
+        write_content(&mut file)?;
+        temp_file_path
+    };
+    atomic_replace(path, temp_file.as_path())?;
+    Ok(())
 }
 
 #[cfg(target_os = "windows")]
@@ -4331,6 +4781,7 @@ mod tests {
     use super::*;
     use gpui::BackgroundExecutor;
     use std::os::unix::fs::OpenOptionsExt as _;
+    use std::sync::{atomic::AtomicBool, mpsc};
 
     #[gpui::test]
     async fn test_git_command_times_out_and_kills_git(executor: BackgroundExecutor) {
@@ -4413,31 +4864,1057 @@ mod tests {
         assert!(!has_reader, "the timed out git process is still running");
     }
 
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
-    #[test]
-    fn test_displaced_content_of_another_writer_is_restored() {
+    #[gpui::test]
+    async fn test_write_if_unchanged_replaces_only_the_expected_content(
+        executor: BackgroundExecutor,
+    ) {
+        executor.allow_parking();
+        let fs = RealFs::new(None, executor);
         let temp_dir = tempfile::TempDir::new().unwrap();
-        let target = temp_dir.path().join("settings.json");
-        let mut holder = temp_dir.path().join("displaced");
-        std::fs::write(&target, "ours").unwrap();
-        std::fs::write(&holder, "theirs").unwrap();
+        let lock_path = temp_dir.path().join("locks").join("write.lock");
+        let directory = temp_dir.path().join("config");
+        std::fs::create_dir(&directory).unwrap();
+        let path = directory.join("settings.json");
+        let foreign = b"{\"foreign\": true}\xff".to_vec();
+        std::fs::write(&path, &foreign).unwrap();
+        let original_inode = std::fs::metadata(&path).unwrap().ino();
+        let link_path = temp_dir.path().join("link.json");
+        std::os::unix::fs::symlink("config/settings.json", &link_path).unwrap();
 
-        let written =
-            resolve_displaced_content(&target, &mut holder, b"base", b"ours", |target, holder| {
-                let target_content = std::fs::read(target)?;
-                std::fs::write(target, std::fs::read(&*holder)?)?;
-                std::fs::write(&*holder, target_content)?;
-                Ok(())
-            })
+        let replaced = write_if_unchanged_in_place(&fs, &link_path, b"old", b"ours", &lock_path)
+            .await
             .unwrap();
+        assert_eq!((replaced, std::fs::read(&path).unwrap()), (false, foreign));
 
+        let replaced = write_if_unchanged_in_place(
+            &fs,
+            &link_path,
+            b"{\"foreign\": true}\xff",
+            b"ours",
+            &lock_path,
+        )
+        .await;
         assert_eq!(
             (
-                written,
-                std::fs::read_to_string(&target).unwrap(),
-                holder.exists()
+                replaced.unwrap(),
+                std::fs::read(&path).unwrap(),
+                std::fs::read_link(&link_path).unwrap(),
+                std::fs::metadata(&path).unwrap().ino(),
             ),
-            (false, String::from("theirs"), false)
+            (
+                true,
+                b"ours".to_vec(),
+                PathBuf::from("config/settings.json"),
+                original_inode,
+            )
         );
+        assert_eq!(file_names(&directory), ["settings.json"]);
+    }
+
+    #[gpui::test]
+    async fn test_write_if_unchanged_treats_a_dangling_link_and_a_link_to_a_device_as_an_empty_file(
+        executor: BackgroundExecutor,
+    ) {
+        executor.allow_parking();
+        let fs = RealFs::new(None, executor);
+        let temp_dir = tempfile::TempDir::new().unwrap();
+        let lock_path = temp_dir.path().join("write.lock");
+        let directory = temp_dir.path().join("config");
+        std::fs::create_dir(&directory).unwrap();
+        let path = directory.join("settings.json");
+        std::os::unix::fs::symlink("missing.json", &path).unwrap();
+
+        let replaced = write_if_unchanged_in_place(&fs, &path, b"expected", b"ours", &lock_path)
+            .await
+            .unwrap();
+        assert_eq!(
+            (replaced, std::fs::read_link(&path).unwrap()),
+            (false, PathBuf::from("missing.json"))
+        );
+
+        let replaced = write_if_unchanged_in_place(&fs, &path, b"", b"ours", &lock_path)
+            .await
+            .unwrap();
+        assert_eq!(
+            (
+                replaced,
+                std::fs::read(&path).unwrap(),
+                std::fs::read_link(&path).unwrap()
+            ),
+            (true, b"ours".to_vec(), PathBuf::from("missing.json"))
+        );
+        assert_eq!(file_names(&directory), ["missing.json", "settings.json"]);
+
+        let device_directory_is_writable = tempfile::tempfile_in("/dev").is_ok();
+        if !device_directory_is_writable {
+            std::fs::remove_file(&path).unwrap();
+            std::os::unix::fs::symlink("/dev/null", &path).unwrap();
+            let replaced = write_if_unchanged_in_place(&fs, &path, b"", b"ours", &lock_path)
+                .await
+                .unwrap();
+            assert_eq!(
+                (
+                    replaced,
+                    std::fs::read(&path).unwrap(),
+                    std::fs::read_link(&path).ok()
+                ),
+                (true, b"ours".to_vec(), None)
+            );
+        }
+    }
+
+    #[gpui::test]
+    async fn test_write_if_unchanged_keeps_a_link_whose_target_cannot_be_resolved(
+        executor: BackgroundExecutor,
+    ) {
+        executor.allow_parking();
+        let fs = RealFs::new(None, executor);
+        let temp_dir = tempfile::TempDir::new().unwrap();
+        let lock_path = temp_dir.path().join("write.lock");
+        let long_name = "a".repeat(200);
+        let mut directory = temp_dir.path().to_path_buf();
+        for _ in 0..21 {
+            std::fs::create_dir(directory.join(&long_name)).unwrap();
+            std::os::unix::fs::symlink(&long_name, directory.join("link")).unwrap();
+            directory.push("link");
+        }
+        let target = directory.join("settings.json");
+        std::fs::write(&target, "old").unwrap();
+        let path = temp_dir.path().join("settings.json");
+        std::os::unix::fs::symlink(&target, &path).unwrap();
+
+        let replaced = write_if_unchanged_in_place(&fs, &path, b"old", b"ours", &lock_path).await;
+        assert_eq!(
+            (
+                replaced.map_err(|error| error.to_string()),
+                std::fs::read_link(&path).unwrap(),
+                std::fs::read(&target).unwrap()
+            ),
+            (
+                Err(format!("canonicalizing {path:?}")),
+                target,
+                b"old".to_vec()
+            )
+        );
+    }
+
+    #[gpui::test]
+    async fn test_write_if_unchanged_fails_closed_when_lock_cannot_be_taken(
+        executor: BackgroundExecutor,
+    ) {
+        executor.allow_parking();
+        let fs = RealFs::new(None, executor.clone());
+        let temp_dir = tempfile::TempDir::new().unwrap();
+        let blocked_lock_path = temp_dir.path().join("blocked.lock");
+        std::fs::create_dir(&blocked_lock_path).unwrap();
+        let path = temp_dir.path().join("settings.json");
+        std::fs::write(&path, "old").unwrap();
+
+        assert!(
+            write_if_unchanged_in_place(&fs, &path, b"other", b"ours", &blocked_lock_path)
+                .await
+                .is_err()
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), b"old");
+
+        assert!(
+            write_if_unchanged_in_place(&fs, &path, b"old", b"ours", &blocked_lock_path)
+                .await
+                .is_err()
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), b"old");
+
+        assert!(
+            fs.save_in_place_with_lock(
+                path.clone(),
+                Rope::from("saved"),
+                LineEnding::Unix,
+                blocked_lock_path.clone(),
+            )
+            .await
+            .is_err()
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), b"old");
+
+        assert!(
+            fs.write_in_place_with_lock(
+                path.clone(),
+                b"written".to_vec(),
+                blocked_lock_path.clone(),
+            )
+            .await
+            .is_err()
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), b"old");
+
+        let valid_lock_path = temp_dir.path().join("valid.lock");
+        for _ in 0..20 {
+            std::fs::write(&path, "old").unwrap();
+            let first = executor.spawn({
+                let fs = fs.clone();
+                let path = path.clone();
+                let lock_path = valid_lock_path.clone();
+                async move {
+                    write_if_unchanged_in_place(&fs, &path, b"old", b"writer-a", &lock_path)
+                        .await
+                        .unwrap()
+                }
+            });
+            let second = executor.spawn({
+                let fs = fs.clone();
+                let path = path.clone();
+                let lock_path = valid_lock_path.clone();
+                async move {
+                    write_if_unchanged_in_place(&fs, &path, b"old", b"writer-b", &lock_path)
+                        .await
+                        .unwrap()
+                }
+            });
+            let (first, second) = futures::join!(first, second);
+            assert_ne!(first, second);
+            let expected_winner: &[u8] = if first { b"writer-a" } else { b"writer-b" };
+            assert_eq!(std::fs::read(&path).unwrap(), expected_winner);
+        }
+    }
+
+    #[gpui::test]
+    async fn test_in_place_writes_preserve_hard_links_xattrs_permissions_and_work_in_0555_dir(
+        executor: BackgroundExecutor,
+    ) {
+        executor.allow_parking();
+        let fs = RealFs::new(None, executor);
+        let temp_dir = tempfile::TempDir::new().unwrap();
+        let lock_path = temp_dir.path().join("write.lock");
+        let dir = temp_dir.path().join("config");
+        std::fs::create_dir(&dir).unwrap();
+        let primary = dir.join("settings.json");
+        let hard_link = temp_dir.path().join("hardlink.json");
+        std::fs::write(&primary, r#"{"tab_size":2}"#).unwrap();
+        std::fs::set_permissions(&primary, std::fs::Permissions::from_mode(0o640)).unwrap();
+        std::fs::hard_link(&primary, &hard_link).unwrap();
+        let original_inode = std::fs::metadata(&primary).unwrap().ino();
+
+        let xattr_name = "user.zed_test_attr";
+        let xattr_value = b"preserved";
+        let xattr_supported = rustix::fs::setxattr(
+            &primary,
+            xattr_name,
+            xattr_value,
+            rustix::fs::XattrFlags::empty(),
+        )
+        .is_ok();
+
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+
+        let write_result = write_if_unchanged_in_place(
+            &fs,
+            &primary,
+            br#"{"tab_size":2}"#,
+            br#"{"tab_size":4}"#,
+            &lock_path,
+        )
+        .await;
+        let save_result = fs
+            .save_in_place_with_lock(
+                primary.clone(),
+                Rope::from(r#"{"tab_size":8,"vim_mode":true}"#),
+                LineEnding::Unix,
+                lock_path.clone(),
+            )
+            .await;
+        let raw_write_result = fs
+            .write_in_place_with_lock(
+                primary.clone(),
+                br#"{"tab_size":1}"#.to_vec(),
+                lock_path.clone(),
+            )
+            .await;
+
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        assert!(write_result.unwrap());
+        save_result.unwrap();
+        raw_write_result.unwrap();
+        assert_eq!(std::fs::metadata(&primary).unwrap().ino(), original_inode);
+        assert_eq!(std::fs::metadata(&hard_link).unwrap().ino(), original_inode);
+        assert_eq!(std::fs::read(&primary).unwrap(), br#"{"tab_size":1}"#);
+        assert_eq!(std::fs::read(&hard_link).unwrap(), br#"{"tab_size":1}"#);
+        assert_eq!(
+            std::fs::metadata(&primary).unwrap().permissions().mode() & 0o777,
+            0o640
+        );
+        if xattr_supported {
+            let mut buffer = [0u8; 32];
+            let len = rustix::fs::getxattr(&primary, xattr_name, &mut buffer).unwrap();
+            assert_eq!(&buffer[..len], xattr_value);
+        }
+
+        std::fs::set_permissions(&primary, std::fs::Permissions::from_mode(0o444)).unwrap();
+        let readonly_error = write_if_unchanged_in_place(
+            &fs,
+            &primary,
+            br#"{"tab_size":1}"#,
+            br#"{"tab_size":9}"#,
+            &lock_path,
+        )
+        .await
+        .unwrap_err();
+        let readonly_save_error = fs
+            .save_in_place_with_lock(
+                primary.clone(),
+                Rope::from(r#"{"tab_size":9}"#),
+                LineEnding::Unix,
+                lock_path.clone(),
+            )
+            .await
+            .unwrap_err();
+        std::fs::set_permissions(&primary, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+        assert_eq!(
+            readonly_error
+                .downcast_ref::<io::Error>()
+                .map(io::Error::kind),
+            Some(io::ErrorKind::PermissionDenied)
+        );
+        assert_eq!(
+            readonly_save_error
+                .downcast_ref::<io::Error>()
+                .map(io::Error::kind),
+            Some(io::ErrorKind::PermissionDenied)
+        );
+        assert_eq!(std::fs::read(&primary).unwrap(), br#"{"tab_size":1}"#);
+    }
+
+    #[gpui::test]
+    async fn test_concurrent_writes_serialize_even_when_coordination_lock_is_unlinked(
+        executor: BackgroundExecutor,
+    ) {
+        executor.allow_parking();
+        let fs = RealFs::new(None, executor.clone());
+        let temp_dir = tempfile::TempDir::new().unwrap();
+        let lock_path = temp_dir.path().join("write.lock");
+        let path = temp_dir.path().join("settings.json");
+        let initial = br#"{"tab_size":2}"#;
+        let first_write = br#"{"tab_size":4}"#;
+        let second_write = br#"{"tab_size":8}"#;
+        std::fs::write(&path, initial).unwrap();
+        let original_inode = std::fs::metadata(&path).unwrap().ino();
+
+        let (unlinked_tx, unlinked_rx) = mpsc::channel();
+        let second_finished = Arc::new(AtomicBool::new(false));
+
+        let first = executor.spawn({
+            let fs = fs.clone();
+            let path = path.clone();
+            let lock_path = lock_path.clone();
+            let second_finished = second_finished.clone();
+            async move {
+                let lock_path_to_unlink = lock_path.clone();
+                fs.conditional_write_with_hook(
+                    path,
+                    initial.to_vec(),
+                    first_write.to_vec(),
+                    None,
+                    ConditionalWriteMode::InPlace,
+                    lock_path,
+                    move || {
+                        std::fs::remove_file(&lock_path_to_unlink).unwrap();
+                        unlinked_tx.send(()).unwrap();
+                        std::thread::sleep(Duration::from_millis(50));
+                        assert!(!second_finished.load(Ordering::SeqCst));
+                    },
+                )
+                .await
+            }
+        });
+
+        let second = executor.spawn({
+            let fs = fs.clone();
+            let path = path.clone();
+            let lock_path = lock_path.clone();
+            let second_finished = second_finished.clone();
+            async move {
+                smol::unblock(move || unlinked_rx.recv().unwrap()).await;
+                let result =
+                    write_if_unchanged_in_place(&fs, &path, initial, second_write, &lock_path)
+                        .await;
+                second_finished.store(true, Ordering::SeqCst);
+                result
+            }
+        });
+
+        let (first_result, second_result) = futures::join!(first, second);
+        assert_eq!(
+            (first_result.unwrap(), second_result.unwrap()),
+            (true, false)
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), first_write);
+        assert_eq!(std::fs::metadata(&path).unwrap().ino(), original_inode);
+
+        let identity_lock_path = temp_dir.path().join("identity.lock");
+        let holder_a = fs
+            .lock_coordination_file(&identity_lock_path)
+            .await
+            .unwrap();
+        let waiter_b_acquired = Arc::new(AtomicBool::new(false));
+        let waiter_b = executor.spawn({
+            let fs = fs.clone();
+            let identity_lock_path = identity_lock_path.clone();
+            let waiter_b_acquired = waiter_b_acquired.clone();
+            async move {
+                let guard = fs
+                    .lock_coordination_file(&identity_lock_path)
+                    .await
+                    .unwrap();
+                waiter_b_acquired.store(true, Ordering::SeqCst);
+                guard
+            }
+        });
+        executor.run_until_parked();
+        std::fs::remove_file(&identity_lock_path).unwrap();
+        let holder_c = fs
+            .lock_coordination_file(&identity_lock_path)
+            .await
+            .unwrap();
+        drop(holder_a);
+        executor.advance_clock(Duration::from_millis(50));
+        executor.run_until_parked();
+        assert!(!waiter_b_acquired.load(Ordering::SeqCst));
+        drop(holder_c);
+        let _guard_b = waiter_b.await;
+        assert!(waiter_b_acquired.load(Ordering::SeqCst));
+    }
+
+    #[gpui::test]
+    async fn test_atomic_write_does_not_block_on_coordination_lock(executor: BackgroundExecutor) {
+        executor.allow_parking();
+        let fs = RealFs::new(None, executor.clone());
+        let lock_path = conditional_write_lock_path();
+        assert!(lock_path.starts_with(paths::settings_sync_dir()));
+        assert!(!lock_path.starts_with(paths::temp_dir()));
+
+        let temp_dir = tempfile::TempDir::new().unwrap();
+        let path = temp_dir.path().join("ordinary.json");
+        std::fs::write(&path, r#"{"rev":1}"#).unwrap();
+
+        let _held_coordination_lock = fs.lock_coordination_file(&lock_path).await.unwrap();
+        fs.atomic_write(path.clone(), r#"{"rev":2}"#.to_owned())
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), br#"{"rev":2}"#);
+    }
+
+    #[gpui::test]
+    async fn test_locked_save_and_write_serialize_with_write_if_unchanged(
+        executor: BackgroundExecutor,
+    ) {
+        executor.allow_parking();
+        let fs = RealFs::new(None, executor.clone());
+        let temp_dir = tempfile::TempDir::new().unwrap();
+        let lock_path = temp_dir.path().join("write.lock");
+        let path = temp_dir.path().join("settings.json");
+        let initial = br#"{"tab_size":2}"#;
+        let synced = br#"{"tab_size":4}"#;
+        let user_edit = r#"{"tab_size":2,"vim_mode":true}"#;
+
+        for use_save in [true, false] {
+            std::fs::write(&path, initial).unwrap();
+            let (compare_done_tx, compare_done_rx) = mpsc::channel();
+            let (writer_started_tx, writer_started_rx) = mpsc::channel();
+            let writer_finished = Arc::new(AtomicBool::new(false));
+
+            let cas_task = executor.spawn({
+                let fs = fs.clone();
+                let path = path.clone();
+                let lock_path = lock_path.clone();
+                let writer_finished = writer_finished.clone();
+                async move {
+                    fs.conditional_write_with_hook(
+                        path,
+                        initial.to_vec(),
+                        synced.to_vec(),
+                        None,
+                        ConditionalWriteMode::InPlace,
+                        lock_path,
+                        move || {
+                            compare_done_tx.send(()).unwrap();
+                            writer_started_rx.recv().unwrap();
+                            std::thread::sleep(Duration::from_millis(50));
+                            assert!(!writer_finished.load(Ordering::SeqCst));
+                        },
+                    )
+                    .await
+                }
+            });
+            let writer_task = executor.spawn({
+                let fs = fs.clone();
+                let path = path.clone();
+                let lock_path = lock_path.clone();
+                let writer_finished = writer_finished.clone();
+                async move {
+                    smol::unblock(move || {
+                        compare_done_rx.recv().unwrap();
+                        writer_started_tx.send(()).unwrap();
+                    })
+                    .await;
+                    let result = if use_save {
+                        fs.save_in_place_with_lock(
+                            path,
+                            Rope::from(user_edit),
+                            LineEnding::Unix,
+                            lock_path,
+                        )
+                        .await
+                    } else {
+                        fs.write_in_place_with_lock(path, user_edit.as_bytes().to_vec(), lock_path)
+                            .await
+                    };
+                    writer_finished.store(true, Ordering::SeqCst);
+                    result
+                }
+            });
+
+            let (cas_result, write_result) = futures::join!(cas_task, writer_task);
+            assert!(cas_result.unwrap());
+            write_result.unwrap();
+            assert_eq!(std::fs::read(&path).unwrap(), user_edit.as_bytes());
+        }
+
+        for use_save in [true, false] {
+            std::fs::write(&path, initial).unwrap();
+            if use_save {
+                fs.save_in_place_with_lock(
+                    path.clone(),
+                    Rope::from(user_edit),
+                    LineEnding::Unix,
+                    lock_path.clone(),
+                )
+                .await
+                .unwrap();
+            } else {
+                fs.write_in_place_with_lock(
+                    path.clone(),
+                    user_edit.as_bytes().to_vec(),
+                    lock_path.clone(),
+                )
+                .await
+                .unwrap();
+            }
+            let replaced = write_if_unchanged_in_place(&fs, &path, initial, synced, &lock_path)
+                .await
+                .unwrap();
+            assert!(!replaced);
+            assert_eq!(std::fs::read(&path).unwrap(), user_edit.as_bytes());
+        }
+
+        for use_save in [true, false] {
+            for _ in 0..20 {
+                std::fs::write(&path, initial).unwrap();
+                let cas_task = executor.spawn({
+                    let fs = fs.clone();
+                    let path = path.clone();
+                    let lock_path = lock_path.clone();
+                    async move {
+                        write_if_unchanged_in_place(&fs, &path, initial, synced, &lock_path).await
+                    }
+                });
+                let writer_task = executor.spawn({
+                    let fs = fs.clone();
+                    let path = path.clone();
+                    let lock_path = lock_path.clone();
+                    async move {
+                        if use_save {
+                            fs.save_in_place_with_lock(
+                                path,
+                                Rope::from(user_edit),
+                                LineEnding::Unix,
+                                lock_path,
+                            )
+                            .await
+                        } else {
+                            fs.write_in_place_with_lock(
+                                path,
+                                user_edit.as_bytes().to_vec(),
+                                lock_path,
+                            )
+                            .await
+                        }
+                    }
+                });
+                let (cas_result, write_result) = futures::join!(cas_task, writer_task);
+                cas_result.unwrap();
+                write_result.unwrap();
+                assert_eq!(std::fs::read(&path).unwrap(), user_edit.as_bytes());
+            }
+        }
+    }
+
+    #[gpui::test]
+    async fn test_targets_settings_file_and_locked_save_preserves_symlinks(
+        executor: BackgroundExecutor,
+    ) {
+        executor.allow_parking();
+        let fs = RealFs::new(None, executor);
+        let temp_dir = tempfile::TempDir::new().unwrap();
+        let lock_path = temp_dir.path().join("write.lock");
+        let config_dir = temp_dir.path().join("config");
+        let config_link = temp_dir.path().join("config_link");
+        let dotfiles_dir = temp_dir.path().join("dotfiles");
+        let project_dir = temp_dir.path().join("project");
+        std::fs::create_dir(&config_dir).unwrap();
+        std::fs::create_dir(&dotfiles_dir).unwrap();
+        std::fs::create_dir(&project_dir).unwrap();
+        std::os::unix::fs::symlink(&config_dir, &config_link).unwrap();
+
+        let settings_file = config_dir.join("settings.json");
+        assert!(targets_settings_file(&settings_file, &settings_file));
+        assert!(targets_settings_file(
+            &config_link.join("settings.json"),
+            &settings_file
+        ));
+        assert!(!targets_settings_file(
+            &project_dir.join("settings.json"),
+            &settings_file
+        ));
+        assert!(!targets_settings_file(
+            &project_dir.join("main.rs"),
+            &settings_file
+        ));
+
+        let future_target = dotfiles_dir.join("future.json");
+        std::os::unix::fs::symlink(&future_target, &settings_file).unwrap();
+        assert!(targets_settings_file(&settings_file, &settings_file));
+        assert!(targets_settings_file(&future_target, &settings_file));
+        std::fs::remove_file(&settings_file).unwrap();
+
+        let dotfiles_target = dotfiles_dir.join("custom_settings.json");
+        std::fs::write(&dotfiles_target, "{}").unwrap();
+        let target_inode = std::fs::metadata(&dotfiles_target).unwrap().ino();
+        std::os::unix::fs::symlink(&dotfiles_target, &settings_file).unwrap();
+        let alias_link = temp_dir.path().join("alias.json");
+        std::os::unix::fs::symlink(&settings_file, &alias_link).unwrap();
+
+        assert!(targets_settings_file(&settings_file, &settings_file));
+        assert!(targets_settings_file(&dotfiles_target, &settings_file));
+        assert!(targets_settings_file(&alias_link, &settings_file));
+        assert!(!targets_settings_file(
+            &project_dir.join("custom_settings.json"),
+            &settings_file
+        ));
+
+        fs.save_in_place_with_lock(
+            settings_file.clone(),
+            Rope::from("{\n  \"tab_size\": 2\n}"),
+            LineEnding::Windows,
+            lock_path.clone(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            (
+                std::fs::read(&dotfiles_target).unwrap(),
+                std::fs::read_link(&settings_file).unwrap(),
+                std::fs::metadata(&dotfiles_target).unwrap().ino(),
+            ),
+            (
+                b"{\r\n  \"tab_size\": 2\r\n}".to_vec(),
+                dotfiles_target.clone(),
+                target_inode,
+            )
+        );
+        assert_eq!(file_names(&dotfiles_dir), ["custom_settings.json"]);
+
+        fs.save_in_place_with_lock(
+            dotfiles_target.clone(),
+            Rope::from(r#"{"tab_size":4}"#),
+            LineEnding::Unix,
+            lock_path.clone(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            (
+                std::fs::read(&dotfiles_target).unwrap(),
+                std::fs::read_link(&settings_file).unwrap(),
+                std::fs::metadata(&dotfiles_target).unwrap().ino(),
+            ),
+            (
+                br#"{"tab_size":4}"#.to_vec(),
+                dotfiles_target.clone(),
+                target_inode,
+            )
+        );
+        assert_eq!(file_names(&dotfiles_dir), ["custom_settings.json"]);
+
+        fs.write_in_place_with_lock(
+            settings_file.clone(),
+            b"{\"bom\":true}\xff".to_vec(),
+            lock_path,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            (
+                std::fs::read(&dotfiles_target).unwrap(),
+                std::fs::read_link(&settings_file).unwrap(),
+                std::fs::metadata(&dotfiles_target).unwrap().ino(),
+            ),
+            (
+                b"{\"bom\":true}\xff".to_vec(),
+                dotfiles_target,
+                target_inode,
+            )
+        );
+        assert_eq!(file_names(&dotfiles_dir), ["custom_settings.json"]);
+    }
+
+    #[gpui::test]
+    async fn test_concurrent_conditional_writes_do_not_lose_updates(executor: BackgroundExecutor) {
+        const WRITERS: usize = 4;
+        const INCREMENTS_PER_WRITER: usize = 50;
+
+        executor.allow_parking();
+        let fs = RealFs::new(None, executor.clone());
+        let temp_dir = tempfile::TempDir::new().unwrap();
+        let lock_path = temp_dir.path().join("write.lock");
+        let directory = temp_dir.path().join("config");
+        std::fs::create_dir(&directory).unwrap();
+        let path = directory.join("counter");
+        std::fs::write(&path, "0").unwrap();
+        let original_inode = std::fs::metadata(&path).unwrap().ino();
+
+        let tasks = (0..WRITERS)
+            .map(|_| {
+                let fs = fs.clone();
+                let path = path.clone();
+                let lock_path = lock_path.clone();
+                executor.spawn(async move {
+                    for _ in 0..INCREMENTS_PER_WRITER {
+                        loop {
+                            let current = std::fs::read_to_string(&path).unwrap();
+                            let next = (current.parse::<usize>().unwrap() + 1).to_string();
+                            let replaced = write_if_unchanged_in_place(
+                                &fs,
+                                &path,
+                                current.as_bytes(),
+                                next.as_bytes(),
+                                &lock_path,
+                            )
+                            .await
+                            .unwrap();
+                            if replaced {
+                                break;
+                            }
+                        }
+                    }
+                })
+            })
+            .collect::<Vec<_>>();
+        futures::future::join_all(tasks).await;
+
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            (WRITERS * INCREMENTS_PER_WRITER).to_string()
+        );
+        assert_eq!(std::fs::metadata(&path).unwrap().ino(), original_inode);
+        assert_eq!(file_names(&directory), ["counter"]);
+    }
+
+    #[gpui::test]
+    async fn test_write_if_unchanged_with_guard(executor: BackgroundExecutor) {
+        executor.allow_parking();
+        let fs = RealFs::new(None, executor);
+        let temp_dir = tempfile::TempDir::new().unwrap();
+        let lock_path = temp_dir.path().join("write.lock");
+        let guard_path = temp_dir.path().join("state.json");
+        let target_path = temp_dir.path().join("settings.json");
+
+        std::fs::write(&guard_path, r#"{"rev":1}"#).unwrap();
+        std::fs::write(&target_path, r#"{"tab_size":2}"#).unwrap();
+        let original_inode = std::fs::metadata(&target_path).unwrap().ino();
+
+        let replaced = fs
+            .conditional_write_with_hook(
+                target_path.clone(),
+                br#"{"tab_size":2}"#.to_vec(),
+                br#"{"tab_size":4}"#.to_vec(),
+                Some((guard_path.clone(), br#"{"rev":9}"#.to_vec())),
+                ConditionalWriteMode::InPlace,
+                lock_path.clone(),
+                || {},
+            )
+            .await
+            .unwrap();
+        assert!(!replaced);
+        assert_eq!(std::fs::read(&target_path).unwrap(), br#"{"tab_size":2}"#);
+
+        let replaced = fs
+            .conditional_write_with_hook(
+                target_path.clone(),
+                br#"{"tab_size":9}"#.to_vec(),
+                br#"{"tab_size":4}"#.to_vec(),
+                Some((guard_path.clone(), br#"{"rev":1}"#.to_vec())),
+                ConditionalWriteMode::InPlace,
+                lock_path.clone(),
+                || {},
+            )
+            .await
+            .unwrap();
+        assert!(!replaced);
+        assert_eq!(std::fs::read(&target_path).unwrap(), br#"{"tab_size":2}"#);
+
+        let replaced = fs
+            .conditional_write_with_hook(
+                target_path.clone(),
+                br#"{"tab_size":2}"#.to_vec(),
+                br#"{"tab_size":4}"#.to_vec(),
+                Some((guard_path.clone(), br#"{"rev":1}"#.to_vec())),
+                ConditionalWriteMode::InPlace,
+                lock_path.clone(),
+                || {},
+            )
+            .await
+            .unwrap();
+        assert!(replaced);
+        assert_eq!(std::fs::read(&target_path).unwrap(), br#"{"tab_size":4}"#);
+        assert_eq!(
+            std::fs::metadata(&target_path).unwrap().ino(),
+            original_inode
+        );
+
+        let missing_target = temp_dir.path().join("nested").join("new_settings.json");
+        let replaced = fs
+            .conditional_write_with_hook(
+                missing_target.clone(),
+                Vec::new(),
+                br#"{"tab_size":4}"#.to_vec(),
+                Some((guard_path, br#"{"rev":999}"#.to_vec())),
+                ConditionalWriteMode::InPlace,
+                lock_path,
+                || {},
+            )
+            .await
+            .unwrap();
+        assert!(!replaced);
+        assert!(!missing_target.exists());
+        assert!(!temp_dir.path().join("nested").exists());
+    }
+
+    #[cfg(feature = "test-support")]
+    #[gpui::test]
+    async fn test_fake_fs_write_if_unchanged_with_guard(executor: BackgroundExecutor) {
+        let fs = FakeFs::new(executor);
+        fs.create_dir(Path::new("/config")).await.unwrap();
+        let guard_path = PathBuf::from("/config/state.json");
+        let target_path = PathBuf::from("/config/settings.json");
+        fs.insert_file(&guard_path, br#"{"rev":1}"#.to_vec()).await;
+        fs.insert_file(&target_path, br#"{"tab_size":2}"#.to_vec())
+            .await;
+        let original_inode = fs.metadata(&target_path).await.unwrap().unwrap().inode;
+
+        let replaced = fs
+            .write_if_unchanged_with_guard(
+                target_path.clone(),
+                r#"{"tab_size":2}"#.to_owned(),
+                r#"{"tab_size":4}"#.to_owned(),
+                guard_path.clone(),
+                r#"{"rev":9}"#.to_owned(),
+            )
+            .await
+            .unwrap();
+        assert!(!replaced);
+        assert_eq!(fs.load(&target_path).await.unwrap(), r#"{"tab_size":2}"#);
+
+        let replaced = fs
+            .write_if_unchanged_with_guard(
+                target_path.clone(),
+                r#"{"tab_size":2}"#.to_owned(),
+                r#"{"tab_size":4}"#.to_owned(),
+                guard_path.clone(),
+                r#"{"rev":1}"#.to_owned(),
+            )
+            .await
+            .unwrap();
+        assert!(replaced);
+        assert_eq!(fs.load(&target_path).await.unwrap(), r#"{"tab_size":4}"#);
+        assert_eq!(
+            fs.metadata(&target_path).await.unwrap().unwrap().inode,
+            original_inode
+        );
+    }
+
+    #[gpui::test]
+    async fn test_dangling_symlink_preserved_and_target_created_by_locked_save(
+        executor: BackgroundExecutor,
+    ) {
+        executor.allow_parking();
+        let fs = RealFs::new(None, executor);
+        let temp_dir = tempfile::TempDir::new().unwrap();
+        let lock_path = temp_dir.path().join("write.lock");
+        let config_dir = temp_dir.path().join("config");
+        std::fs::create_dir(&config_dir).unwrap();
+
+        let settings_file = config_dir.join("settings.json");
+        let dangling_alias = temp_dir.path().join("alias_settings.json");
+        std::os::unix::fs::symlink(&settings_file, &dangling_alias).unwrap();
+
+        fs.save_in_place_with_lock(
+            dangling_alias.clone(),
+            Rope::from(r#"{"tab_size":2}"#),
+            LineEnding::Unix,
+            lock_path.clone(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            (
+                std::fs::read_link(&dangling_alias).unwrap(),
+                std::fs::read(&settings_file).unwrap(),
+            ),
+            (settings_file.clone(), br#"{"tab_size":2}"#.to_vec())
+        );
+        assert!(targets_settings_file(&dangling_alias, &settings_file));
+
+        let chained_dir = temp_dir.path().join("chain");
+        std::fs::create_dir(&chained_dir).unwrap();
+        let first_link = chained_dir.join("settings.json");
+        let second_link = chained_dir.join("hop.json");
+        std::os::unix::fs::symlink("hop.json", &first_link).unwrap();
+        std::os::unix::fs::symlink("../dotfiles/nested/future.json", &second_link).unwrap();
+
+        fs.save_in_place_with_lock(
+            first_link.clone(),
+            Rope::from(r#"{"vim_mode":true}"#),
+            LineEnding::Unix,
+            lock_path,
+        )
+        .await
+        .unwrap();
+        let created_target = temp_dir.path().join("dotfiles/nested/future.json");
+        assert_eq!(
+            (
+                std::fs::read_link(&first_link).unwrap(),
+                std::fs::read_link(&second_link).unwrap(),
+                std::fs::read(&created_target).unwrap(),
+            ),
+            (
+                PathBuf::from("hop.json"),
+                PathBuf::from("../dotfiles/nested/future.json"),
+                br#"{"vim_mode":true}"#.to_vec(),
+            )
+        );
+
+        let missing_case_dir = temp_dir.path().join("case_check");
+        std::fs::create_dir(&missing_case_dir).unwrap();
+        let lower_settings = missing_case_dir.join("settings.json");
+        let upper_settings = missing_case_dir.join("SETTINGS.JSON");
+        assert_eq!(
+            targets_settings_file(&upper_settings, &lower_settings),
+            cfg!(any(target_os = "macos", target_os = "windows"))
+        );
+
+        assert_eq!(
+            normalized_parent(Path::new("settings.json")),
+            Path::new(".")
+        );
+    }
+
+    #[gpui::test]
+    async fn test_write_if_unchanged_creates_parent_dirs_and_preserves_unix_permissions(
+        executor: BackgroundExecutor,
+    ) {
+        executor.allow_parking();
+        let fs = RealFs::new(None, executor);
+        let temp_dir = tempfile::TempDir::new().unwrap();
+        let lock_path = temp_dir.path().join("write.lock");
+        let path = temp_dir
+            .path()
+            .join("fresh")
+            .join("zed")
+            .join("settings.json");
+
+        let created =
+            write_if_unchanged_in_place(&fs, &path, b"", br#"{"tab_size":2}"#, &lock_path)
+                .await
+                .unwrap();
+        assert!(created);
+        assert_eq!(std::fs::read(&path).unwrap(), br#"{"tab_size":2}"#);
+
+        let state_path = temp_dir.path().join("fresh").join("state.json");
+        let state_created = fs
+            .conditional_write_with_hook(
+                state_path.clone(),
+                Vec::new(),
+                br#"{"rev":1}"#.to_vec(),
+                None,
+                ConditionalWriteMode::AtomicReplace,
+                lock_path.clone(),
+                || {},
+            )
+            .await
+            .unwrap();
+        assert!(state_created);
+        std::fs::set_permissions(&state_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let state_replaced = fs
+            .conditional_write_with_hook(
+                state_path.clone(),
+                br#"{"rev":1}"#.to_vec(),
+                br#"{"rev":2}"#.to_vec(),
+                None,
+                ConditionalWriteMode::AtomicReplace,
+                lock_path.clone(),
+                || {},
+            )
+            .await
+            .unwrap();
+        assert!(state_replaced);
+        assert_eq!(std::fs::read(&state_path).unwrap(), br#"{"rev":2}"#);
+        assert_eq!(
+            std::fs::metadata(&state_path).unwrap().permissions().mode() & 0o777,
+            0o644
+        );
+
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o640)).unwrap();
+        fs.save_in_place_with_lock(
+            path.clone(),
+            Rope::from(r#"{"tab_size":8}"#),
+            LineEnding::Unix,
+            lock_path,
+        )
+        .await
+        .unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), br#"{"tab_size":8}"#);
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o640
+        );
+    }
+
+    async fn write_if_unchanged_in_place(
+        fs: &RealFs,
+        path: &Path,
+        expected: &[u8],
+        data: &[u8],
+        lock_path: &Path,
+    ) -> Result<bool> {
+        fs.conditional_write_with_hook(
+            path.to_path_buf(),
+            expected.to_vec(),
+            data.to_vec(),
+            None,
+            ConditionalWriteMode::InPlace,
+            lock_path.to_path_buf(),
+            || {},
+        )
+        .await
+    }
+
+    fn file_names(directory: &Path) -> Vec<OsString> {
+        let mut names = std::fs::read_dir(directory)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect::<Vec<_>>();
+        names.sort();
+        names
     }
 }
