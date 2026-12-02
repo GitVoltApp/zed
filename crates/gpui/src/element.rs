@@ -622,7 +622,9 @@ impl<E: Element> Drawable<E> {
             _ => panic!("cannot measure after painting"),
         };
 
-        window.layout_bounds(layout_id).size
+        // Return the unsnapped size, so that a list stacking items at this pitch doesn't drift by a
+        // rounding error on every item.
+        window.layout_size(layout_id)
     }
 }
 
