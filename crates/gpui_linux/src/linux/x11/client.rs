@@ -82,6 +82,8 @@ const GPUI_X11_SCALE_FACTOR_ENV: &str = "GPUI_X11_SCALE_FACTOR";
 pub(crate) struct WindowRef {
     window: X11WindowStatePtr,
     refresh_state: Option<RefreshState>,
+    /// The ping that starts a parked refresh loop again.
+    wake_token: Option<RegistrationToken>,
     last_visibility: Visibility,
     is_mapped: bool,
 }
@@ -113,6 +115,10 @@ impl Deref for WindowRef {
 
 enum RefreshState {
     Hidden {
+        refresh_rate: Duration,
+    },
+    /// Visible, with nothing to draw: no timer runs until GPUI asks for a frame.
+    Parked {
         refresh_rate: Duration,
     },
     PeriodicRefresh {
@@ -255,12 +261,16 @@ impl X11ClientStatePtr {
         };
         let mut state = client.0.borrow_mut();
 
-        if let Some(window_ref) = state.windows.remove(&x_window)
-            && let Some(RefreshState::PeriodicRefresh {
+        if let Some(window_ref) = state.windows.remove(&x_window) {
+            if let Some(RefreshState::PeriodicRefresh {
                 event_loop_token, ..
             }) = window_ref.refresh_state
-        {
-            state.loop_handle.remove(event_loop_token);
+            {
+                state.loop_handle.remove(event_loop_token);
+            }
+            if let Some(token) = window_ref.wake_token {
+                state.loop_handle.remove(token);
+            }
         }
         if state.mouse_focused_window == Some(x_window) {
             state.mouse_focused_window = None;
@@ -343,11 +353,14 @@ impl Drop for X11Connection {
         let refresh_tokens = state
             .windows
             .values_mut()
-            .filter_map(|window| match window.refresh_state.take() {
-                Some(RefreshState::PeriodicRefresh {
-                    event_loop_token, ..
-                }) => Some(event_loop_token),
-                _ => None,
+            .flat_map(|window| {
+                let refresh = match window.refresh_state.take() {
+                    Some(RefreshState::PeriodicRefresh {
+                        event_loop_token, ..
+                    }) => Some(event_loop_token),
+                    _ => None,
+                };
+                refresh.into_iter().chain(window.wake_token.take())
             })
             .collect::<Vec<_>>();
         for token in refresh_tokens {
@@ -1742,9 +1755,33 @@ impl X11Client {
         .log_err();
         xcb_flush(&state.xcb_connection);
 
+        // GPUI asking a parked window for a frame starts its refresh loop again.
+        let wake_token = match calloop::ping::make_ping() {
+            Ok((ping, source)) => {
+                let this = state.this.clone();
+                let token = state
+                    .loop_handle
+                    .insert_source(source, move |(), &mut (), _| {
+                        if let Some(client) = this.get_client() {
+                            client.0.borrow_mut().wake_refresh_loop(x_window);
+                        }
+                    })
+                    .log_err();
+                if token.is_some() {
+                    *window.0.frame_demand.wake.borrow_mut() = Some(ping);
+                }
+                token
+            }
+            Err(error) => {
+                log::error!("X11: no frame ping, so the window's refresh loop never parks: {error}");
+                None
+            }
+        };
+
         let window_ref = WindowRef {
             window: window.0.clone(),
             refresh_state: None,
+            wake_token,
             last_visibility: Visibility::UNOBSCURED,
             is_mapped: false,
         };
@@ -1974,8 +2011,12 @@ impl X11ClientState {
         match (is_visible, window_ref.refresh_state.take()) {
             (false, refresh_state @ Some(RefreshState::Hidden { .. }))
             | (false, refresh_state @ None)
-            | (true, refresh_state @ Some(RefreshState::PeriodicRefresh { .. })) => {
+            | (true, refresh_state @ Some(RefreshState::PeriodicRefresh { .. }))
+            | (true, refresh_state @ Some(RefreshState::Parked { .. })) => {
                 window_ref.refresh_state = refresh_state;
+            }
+            (false, Some(RefreshState::Parked { refresh_rate })) => {
+                window_ref.refresh_state = Some(RefreshState::Hidden { refresh_rate });
             }
             (
                 false,
@@ -2046,16 +2087,49 @@ impl X11ClientState {
         }
     }
 
+    /// A parked window's refresh loop, started again: GPUI asked it for a frame.
+    fn wake_refresh_loop(&mut self, x_window: xproto::Window) {
+        let Some(window_ref) = self.windows.get_mut(&x_window) else {
+            return;
+        };
+        let Some(RefreshState::Parked { refresh_rate }) = window_ref.refresh_state else {
+            return;
+        };
+        let event_loop_token = self.start_refresh_loop(x_window, refresh_rate);
+        if let Some(window_ref) = self.windows.get_mut(&x_window) {
+            window_ref.refresh_state = Some(RefreshState::PeriodicRefresh {
+                refresh_rate,
+                event_loop_token,
+            });
+        }
+    }
+
+    /// Ticks at the display's rate while the window wants frames. After `PARK_AFTER_IDLE_TICKS`
+    /// ticks in which it asked for none (nothing dirty, no next-frame callbacks, nothing to
+    /// present), it stops: an idle window wakes nothing, as on Wayland, until GPUI's
+    /// `schedule_frame` pings it awake.
     #[must_use]
     fn start_refresh_loop(
         &self,
         x_window: xproto::Window,
         refresh_rate: Duration,
     ) -> RegistrationToken {
+        const PARK_AFTER_IDLE_TICKS: u8 = 4;
+        let demand = self
+            .windows
+            .get(&x_window)
+            .map(|window| window.window.frame_demand.clone());
+        if let Some(demand) = &demand {
+            demand.parked.set(false);
+        }
+        let mut idle_ticks = 0u8;
         self.loop_handle
             .insert_source(calloop::timer::Timer::immediate(), {
                 let this = self.this.clone();
                 move |mut instant, (), _| {
+                    if let Some(demand) = &demand {
+                        demand.wanted.set(false);
+                    }
                     let Some(client) = this.get_client() else {
                         return calloop::timer::TimeoutAction::Drop;
                     };
@@ -2075,6 +2149,28 @@ impl X11ClientState {
                         xcb_connection
                     };
                     client.process_x11_events(&xcb_connection).log_err();
+
+                    if let Some(demand) = &demand
+                        && demand.wake.borrow().is_some()
+                    {
+                        idle_ticks = if demand.wanted.get() {
+                            0
+                        } else {
+                            idle_ticks.saturating_add(1)
+                        };
+                        if idle_ticks >= PARK_AFTER_IDLE_TICKS {
+                            let mut state = client.0.borrow_mut();
+                            if let Some(window_ref) = state.windows.get_mut(&x_window)
+                                && let Some(RefreshState::PeriodicRefresh { refresh_rate, .. }) =
+                                    window_ref.refresh_state
+                            {
+                                window_ref.refresh_state =
+                                    Some(RefreshState::Parked { refresh_rate });
+                                demand.parked.set(true);
+                                return calloop::timer::TimeoutAction::Drop;
+                            }
+                        }
+                    }
 
                     // Take into account that some frames have been skipped
                     let now = Instant::now();
