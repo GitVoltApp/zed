@@ -30,7 +30,13 @@ use x11rb::{
 };
 
 use std::{
-    cell::RefCell, ffi::c_void, fmt::Display, num::NonZeroU32, ptr::NonNull, rc::Rc, sync::Arc,
+    cell::{Cell, RefCell},
+    ffi::c_void,
+    fmt::Display,
+    num::NonZeroU32,
+    ptr::NonNull,
+    rc::Rc,
+    sync::Arc,
 };
 
 use super::{X11Display, XINPUT_ALL_DEVICE_GROUPS, XINPUT_ALL_DEVICES};
@@ -313,6 +319,26 @@ pub(crate) struct X11WindowStatePtr {
     pub(crate) callbacks: Rc<RefCell<Callbacks>>,
     xcb: Rc<XCBConnection>,
     pub(crate) x_window: xproto::Window,
+    pub(crate) frame_demand: Rc<FrameDemand>,
+}
+
+/// Tracks whether a window has requested a frame, so its refresh loop can stop while it's idle.
+#[derive(Default)]
+pub(crate) struct FrameDemand {
+    pub(crate) wanted: Cell<bool>,
+    pub(crate) parked: Cell<bool>,
+    pub(crate) wake: RefCell<Option<calloop::ping::Ping>>,
+}
+
+impl FrameDemand {
+    pub(crate) fn schedule(&self) {
+        self.wanted.set(true);
+        if self.parked.replace(false)
+            && let Some(wake) = self.wake.borrow().as_ref()
+        {
+            wake.ping();
+        }
+    }
 }
 
 impl rwh::HasWindowHandle for RawWindow {
@@ -958,6 +984,7 @@ impl X11Window {
             callbacks: Rc::new(RefCell::new(Callbacks::default())),
             xcb: xcb.clone(),
             x_window,
+            frame_demand: Rc::new(FrameDemand::default()),
         };
 
         let state = ptr.state.borrow_mut();
@@ -1385,6 +1412,10 @@ impl X11WindowStatePtr {
 }
 
 impl PlatformWindow for X11Window {
+    fn schedule_frame(&self) {
+        self.0.frame_demand.schedule();
+    }
+
     fn bounds(&self) -> Bounds<Pixels> {
         self.0.state.borrow().bounds
     }
