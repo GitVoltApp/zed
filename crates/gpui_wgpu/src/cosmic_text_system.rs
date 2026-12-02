@@ -10,7 +10,7 @@ use gpui::{
     ShapedRun, SharedString, Size, TextRenderingMode, point, size,
 };
 
-use gpui_util::collections::FxHashMap;
+use gpui_util::{ResultExt as _, collections::FxHashMap};
 use itertools::Itertools;
 use parking_lot::RwLock;
 use smallvec::SmallVec;
@@ -58,6 +58,8 @@ struct CosmicTextSystemState {
     /// for every font face in a family.
     font_ids_by_family_cache: FxHashMap<FontKey, SmallVec<[FontId; 4]>>,
     system_font_fallback: String,
+    /// Cached result of `system_emoji_font`.
+    system_emoji_font: Option<Option<(FontId, SharedString)>>,
     missing_glyph_sink: Option<Arc<dyn MissingGlyphSink>>,
 }
 
@@ -140,6 +142,7 @@ impl CosmicTextSystem {
             loaded_font_ids_by_key: FxHashMap::default(),
             font_ids_by_family_cache: FxHashMap::default(),
             system_font_fallback: system_font_fallback.to_string(),
+            system_emoji_font: None,
             missing_glyph_sink: None,
         }))
     }
@@ -159,6 +162,7 @@ impl CosmicTextSystem {
             loaded_font_ids_by_key: FxHashMap::default(),
             font_ids_by_family_cache: FxHashMap::default(),
             system_font_fallback: system_font_fallback.to_string(),
+            system_emoji_font: None,
             missing_glyph_sink: None,
         }))
     }
@@ -328,6 +332,7 @@ impl CosmicTextSystemState {
     #[profiling::function]
     fn add_fonts(&mut self, fonts: Vec<Cow<'static, [u8]>>) -> Result<()> {
         self.font_ids_by_family_cache.clear();
+        self.system_emoji_font = None;
         let db = self.font_system.db_mut();
         for bytes in fonts {
             db.load_font_source(cosmic_text::fontdb::Source::Binary(Arc::new(bytes)));
@@ -557,6 +562,35 @@ impl CosmicTextSystemState {
         Ok(renderer.render(&mut scaler, glyph_id))
     }
 
+    /// Returns the first installed font in `EMOJI_FAMILIES` that has color glyphs.
+    ///
+    /// Emoji-presentation text falls back to this font when the run's own fonts have no color
+    /// glyph for it. Otherwise cosmic-text picks the first font that maps the character, which is
+    /// often a monochrome one (DejaVu Sans maps U+2639 and U+2764).
+    fn system_emoji_font(&mut self) -> Option<(FontId, SharedString)> {
+        if let Some(found) = &self.system_emoji_font {
+            return found.clone();
+        }
+        let mut found = None;
+        for family in EMOJI_FAMILIES {
+            let query = cosmic_text::fontdb::Query {
+                families: &[Family::Name(family)],
+                ..Default::default()
+            };
+            let Some(id) = self.font_system.db().query(&query) else {
+                continue;
+            };
+            if let Some(font_id) = self.font_id_for_cosmic_id(id).log_err()
+                && self.loaded_fonts[font_id.0].has_color_glyphs
+            {
+                found = Some((font_id, SharedString::from(*family)));
+                break;
+            }
+        }
+        self.system_emoji_font = Some(found.clone());
+        found
+    }
+
     /// This is used when cosmic_text has chosen a fallback font instead of using the requested
     /// font, typically to handle some unicode characters. When this happens, `loaded_fonts` may not
     /// yet have an entry for this fallback font, and so one is added.
@@ -701,14 +735,37 @@ impl CosmicTextSystemState {
                 continue;
             };
 
+            // Emoji-presentation graphemes use the run's color font if it has one, otherwise the
+            // system's. The system font goes after the run's fallbacks so it never replaces text
+            // they cover.
+            let emoji_font = if text[offs..run_end].is_ascii() {
+                None
+            } else {
+                self.system_emoji_font().filter(|(emoji_font_id, _)| {
+                    *emoji_font_id != run.font_id
+                        && !properties
+                            .fallback_chain
+                            .iter()
+                            .any(|(font_id, _)| font_id == emoji_font_id)
+                })
+            };
+            let mut chain_with_emoji_font = SmallVec::<[(FontId, SharedString); 4]>::new();
+            let fallback_chain: &[(FontId, SharedString)] = match emoji_font {
+                Some(emoji_font) => {
+                    chain_with_emoji_font.extend(properties.fallback_chain.iter().cloned());
+                    chain_with_emoji_font.push(emoji_font);
+                    &chain_with_emoji_font
+                }
+                None => &properties.fallback_chain,
+            };
+
             let primary_attrs = properties.attributes(run.font_id, &properties.primary_family_name);
-            let fallback_attrs: SmallVec<[Attrs<'_>; 4]> = properties
-                .fallback_chain
+            let fallback_attrs: SmallVec<[Attrs<'_>; 4]> = fallback_chain
                 .iter()
                 .map(|(font_id, family_name)| properties.attributes(*font_id, family_name))
                 .collect();
 
-            let spans = if properties.fallback_chain.is_empty() {
+            let spans = if fallback_chain.is_empty() {
                 let mut spans = SmallVec::<[RunSpan; 4]>::new();
                 spans.push(RunSpan {
                     start: offs,
@@ -720,13 +777,19 @@ impl CosmicTextSystemState {
             } else {
                 let loaded_fonts = &self.loaded_fonts;
                 let covers = |id: FontId, ch: char| charmap_covers(loaded_fonts, id, ch);
+                let is_color = |id: FontId| {
+                    loaded_fonts
+                        .get(id.0)
+                        .is_some_and(|loaded| loaded.has_color_glyphs)
+                };
                 compute_run_spans(
                     text,
                     offs,
                     run.len,
                     run.font_id,
-                    &properties.fallback_chain,
+                    fallback_chain,
                     &covers,
+                    &is_color,
                 )
             };
 
@@ -1047,6 +1110,7 @@ fn compute_run_spans(
     primary: FontId,
     fallback_chain: &[(FontId, SharedString)],
     covers: &impl Fn(FontId, char) -> bool,
+    is_color: &impl Fn(FontId) -> bool,
 ) -> SmallVec<[RunSpan; 4]> {
     let mut spans = SmallVec::new();
     let run_end = run_offset + run_len;
@@ -1069,7 +1133,12 @@ fn compute_run_spans(
     for (grapheme_idx, grapheme) in run_text.grapheme_indices(true) {
         let abs = run_offset + grapheme_idx;
         let ch = grapheme.chars().next().unwrap_or('\0');
-        let next_slot = pick_covering_slot(ch, span_slot, primary, fallback_chain, covers);
+        let color_slot = wants_emoji_presentation(grapheme)
+            .then(|| pick_color_slot(ch, primary, fallback_chain, covers, is_color))
+            .flatten();
+        let next_slot = color_slot.unwrap_or_else(|| {
+            pick_covering_slot(ch, span_slot, primary, fallback_chain, covers, is_color)
+        });
         if next_slot == span_slot {
             continue;
         }
@@ -1107,27 +1176,96 @@ fn slot_font_id(
     }
 }
 
+/// Picks the slot for a grapheme drawn as text, skipping color fonts.
+///
+/// Characters such as ↔, ☹, ™ and digits are only emoji when followed by U+FE0F, so they're kept
+/// off color fonts. If no text font maps one, the primary keeps it and cosmic-text's own fallback
+/// handles it.
 fn pick_covering_slot(
     ch: char,
     current: Option<usize>,
     primary: FontId,
     fallback_chain: &[(FontId, SharedString)],
     covers: &impl Fn(FontId, char) -> bool,
+    is_color: &impl Fn(FontId) -> bool,
 ) -> Option<usize> {
     if (ch as u32) <= 0x7F {
         return None;
     }
-    if covers(primary, ch) {
+    let covers_as_text = |id: FontId| !is_color(id) && covers(id, ch);
+    if covers_as_text(primary) {
         return None;
     }
     let current_id = slot_font_id(current, primary, fallback_chain);
-    if covers(current_id, ch) {
+    if covers_as_text(current_id) {
         return current;
     }
 
     fallback_chain
         .iter()
-        .position(|(fb_id, _)| covers(*fb_id, ch))
+        .position(|&(fb_id, _)| covers_as_text(fb_id))
+}
+
+/// Returns the slot of the first color font that maps `ch`, where `Some(None)` is the primary.
+fn pick_color_slot(
+    ch: char,
+    primary: FontId,
+    fallback_chain: &[(FontId, SharedString)],
+    covers: &impl Fn(FontId, char) -> bool,
+    is_color: &impl Fn(FontId) -> bool,
+) -> Option<Option<usize>> {
+    if is_color(primary) && covers(primary, ch) {
+        return Some(None);
+    }
+    fallback_chain
+        .iter()
+        .position(|&(fb_id, _)| is_color(fb_id) && covers(fb_id, ch))
+        .map(Some)
+}
+
+/// Color emoji families to look for, in order of preference.
+const EMOJI_FAMILIES: &[&str] = &[
+    "Noto Color Emoji",
+    "Apple Color Emoji",
+    "Segoe UI Emoji",
+    "Twemoji",
+    "Twemoji Mozilla",
+    "JoyPixels",
+];
+
+/// Returns whether a grapheme should be drawn as emoji, following UTS #51.
+///
+/// Graphemes starting with an `Emoji_Presentation` character (including regional indicator
+/// pairs) are emoji, as are those containing U+FE0F, a keycap, a skin tone modifier, a tag
+/// sequence, or a ZWJ joining emoji. U+FE0E requests text.
+fn wants_emoji_presentation(grapheme: &str) -> bool {
+    use unicode_properties::{EmojiStatus, UnicodeEmoji as _};
+
+    let mut chars = grapheme.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    if first.is_ascii() && grapheme.len() == 1 {
+        return false;
+    }
+    let mut emoji = matches!(
+        first.emoji_status(),
+        EmojiStatus::EmojiPresentation
+            | EmojiStatus::EmojiPresentationAndModifierBase
+            | EmojiStatus::EmojiPresentationAndEmojiComponent
+            | EmojiStatus::EmojiPresentationAndModifierAndEmojiComponent
+    );
+    for ch in chars {
+        match ch {
+            '\u{FE0E}' => return false,
+            '\u{FE0F}' | '\u{20E3}' | '\u{1F3FB}'..='\u{1F3FF}' | '\u{E0020}'..='\u{E007F}' => {
+                emoji = true
+            }
+            '\u{200D}' => emoji |= first.is_emoji_char(),
+            _ => {}
+        }
+    }
+    emoji
 }
 
 fn charmap_covers(loaded_fonts: &[LoadedFont], id: FontId, ch: char) -> bool {
@@ -1789,7 +1927,7 @@ mod tests {
         let fb = chain(&[1, 2]);
         let covers = |id: FontId, _: char| id == fid(0) || id == fid(1);
         assert_eq!(
-            pick_covering_slot('a', Some(0), primary, &fb, &covers),
+            pick_covering_slot('a', Some(0), primary, &fb, &covers, &|_| false),
             None
         );
     }
@@ -1799,7 +1937,10 @@ mod tests {
         let primary = fid(0);
         let fb = chain(&[1]);
         let covers = |_: FontId, _: char| true;
-        assert_eq!(pick_covering_slot('a', None, primary, &fb, &covers), None);
+        assert_eq!(
+            pick_covering_slot('a', None, primary, &fb, &covers, &|_| false),
+            None
+        );
     }
 
     #[test]
@@ -1809,7 +1950,7 @@ mod tests {
         // only fallback 2 at index 1 covers.
         let covers = |id: FontId, _: char| id == fid(2);
         assert_eq!(
-            pick_covering_slot('字', None, primary, &fb, &covers),
+            pick_covering_slot('字', None, primary, &fb, &covers, &|_| false),
             Some(1)
         );
     }
@@ -1822,7 +1963,7 @@ mod tests {
         // nothing covers. return `None` so the `cosmic-text` built in script
         // fallback can take over during shaping.
         assert_eq!(
-            pick_covering_slot('\u{1F600}', Some(1), primary, &fb, &covers),
+            pick_covering_slot('\u{1F600}', Some(1), primary, &fb, &covers, &|_| false),
             None
         );
     }
@@ -1832,7 +1973,10 @@ mod tests {
         let primary = fid(0);
         let fb: SmallVec<[(FontId, SharedString); 4]> = SmallVec::new();
         let covers = |_: FontId, _: char| false;
-        assert_eq!(pick_covering_slot('a', None, primary, &fb, &covers), None);
+        assert_eq!(
+            pick_covering_slot('a', None, primary, &fb, &covers, &|_| false),
+            None
+        );
     }
 
     #[test]
@@ -1850,7 +1994,7 @@ mod tests {
         let fb: SmallVec<[(FontId, SharedString); 4]> = SmallVec::new();
         let covers = |_: FontId, _: char| false;
         let text = "hello";
-        let spans = compute_run_spans(text, 0, text.len(), primary, &fb, &covers);
+        let spans = compute_run_spans(text, 0, text.len(), primary, &fb, &covers, &|_| false);
         assert_eq!(spans.as_slice(), &[span(0, text.len(), None, primary)]);
     }
 
@@ -1867,7 +2011,7 @@ mod tests {
             }
         };
         let text = "a字b";
-        let spans = compute_run_spans(text, 0, text.len(), primary, &fb, &covers);
+        let spans = compute_run_spans(text, 0, text.len(), primary, &fb, &covers, &|_| false);
         // '字' is 3 bytes so split is at 1 then 4.
         assert_eq!(
             spans.as_slice(),
@@ -1894,7 +2038,7 @@ mod tests {
         let text = "xx字y";
         let run_offset = 2;
         let run_len = text.len() - run_offset;
-        let spans = compute_run_spans(text, run_offset, run_len, primary, &fb, &covers);
+        let spans = compute_run_spans(text, run_offset, run_len, primary, &fb, &covers, &|_| false);
         assert_eq!(
             spans.as_slice(),
             &[span(2, 5, Some(0), fid(1)), span(5, 6, None, primary)]
@@ -1917,7 +2061,7 @@ mod tests {
         };
         // \u{0905} devanagari short a + \u{0902} candrabindu mark.
         let text = "\u{0905}\u{0902}";
-        let spans = compute_run_spans(text, 0, text.len(), primary, &fb, &covers);
+        let spans = compute_run_spans(text, 0, text.len(), primary, &fb, &covers, &|_| false);
         assert_eq!(spans.as_slice(), &[span(0, text.len(), Some(0), fid(1))]);
     }
 
@@ -1929,7 +2073,7 @@ mod tests {
         let covers = |id: FontId, ch: char| id == fid(1) && ch != '\u{200D}';
         // family zwj sequence woman zwj girl.
         let text = "\u{1F469}\u{200D}\u{1F467}";
-        let spans = compute_run_spans(text, 0, text.len(), primary, &fb, &covers);
+        let spans = compute_run_spans(text, 0, text.len(), primary, &fb, &covers, &|_| false);
         assert_eq!(spans.as_slice(), &[span(0, text.len(), Some(0), fid(1))]);
     }
 
@@ -1945,8 +2089,129 @@ mod tests {
             }
         };
         let text = "字字字";
-        let spans = compute_run_spans(text, 0, text.len(), primary, &fb, &covers);
+        let spans = compute_run_spans(text, 0, text.len(), primary, &fb, &covers, &|_| false);
         assert_eq!(spans.as_slice(), &[span(0, text.len(), Some(0), fid(1))]);
+    }
+
+    #[test]
+    fn emoji_presentation_follows_variation_selectors() {
+        for text in [
+            "\u{2194}", "\u{2639}", "\u{2122}", "\u{00A9}", "\u{25B6}", "\u{2764}", "\u{2605}",
+            "\u{00E9}", "a", "1", "#", "*",
+        ] {
+            assert!(!wants_emoji_presentation(text), "{text:?} is text");
+        }
+        for text in [
+            "\u{1F600}",
+            "\u{2194}\u{FE0F}",
+            "\u{2639}\u{FE0F}",
+            "\u{2764}\u{FE0F}",
+            "1\u{FE0F}\u{20E3}",
+            "\u{1F1E8}\u{1F1E6}",
+            "\u{1F44D}\u{1F3FD}",
+            "\u{1F469}\u{200D}\u{1F467}",
+        ] {
+            assert!(wants_emoji_presentation(text), "{text:?} is emoji");
+        }
+        assert!(!wants_emoji_presentation("\u{1F600}\u{FE0E}"));
+    }
+
+    #[test]
+    fn run_spans_send_emoji_presentation_past_a_text_font_to_a_color_font() {
+        let primary = fid(0);
+        // Fallback 1 is a text font that maps everything; fallback 2 is a color font.
+        let fb = chain(&[1, 2]);
+        let covers = |id: FontId, ch: char| id != primary || ch.is_ascii();
+        let is_color = |id: FontId| id == fid(2);
+        let text = "a\u{2639}\u{FE0F}";
+        let spans = compute_run_spans(text, 0, text.len(), primary, &fb, &covers, &is_color);
+        assert_eq!(
+            spans.as_slice(),
+            &[
+                span(0, 1, None, primary),
+                span(1, text.len(), Some(1), fid(2))
+            ]
+        );
+        // Without the variation selector, the character is text and uses the first text font
+        // that maps it.
+        let text = "a\u{2639}";
+        let spans = compute_run_spans(text, 0, text.len(), primary, &fb, &covers, &is_color);
+        assert_eq!(
+            spans.as_slice(),
+            &[
+                span(0, 1, None, primary),
+                span(1, text.len(), Some(0), fid(1))
+            ]
+        );
+    }
+
+    #[test]
+    fn run_spans_keep_text_presentation_off_the_color_font() {
+        let primary = fid(0);
+        // Fallback 2 is the system's color emoji font, appended after the run's chain, and maps
+        // everything. The primary maps ASCII, and fallback 1 (a text font) maps the rest except 😀.
+        let fb = chain(&[1, 2]);
+        let is_color = |id: FontId| id == fid(2);
+        let covers = |id: FontId, ch: char| match id.0 {
+            0 => ch.is_ascii(),
+            1 => ch != '\u{1F600}' && !ch.is_ascii(),
+            _ => true,
+        };
+        let spans =
+            |text: &str| compute_run_spans(text, 0, text.len(), primary, &fb, &covers, &is_color);
+
+        let arrow = "main \u{2194} origin/main";
+        assert_eq!(
+            spans(arrow).as_slice(),
+            &[
+                span(0, 5, None, primary),
+                span(5, 8, Some(0), fid(1)),
+                span(8, arrow.len(), None, primary)
+            ]
+        );
+        let arrow_emoji = "a\u{2194}\u{FE0F}";
+        assert_eq!(
+            spans(arrow_emoji).as_slice(),
+            &[
+                span(0, 1, None, primary),
+                span(1, arrow_emoji.len(), Some(1), fid(2))
+            ]
+        );
+        let grin = "\u{1F600}";
+        assert_eq!(
+            spans(grin).as_slice(),
+            &[span(0, grin.len(), Some(1), fid(2))]
+        );
+        // A digit after an emoji is text again, while a keycap is emoji.
+        let digits = "\u{1F600}12";
+        assert_eq!(
+            spans(digits).as_slice(),
+            &[
+                span(0, 4, Some(1), fid(2)),
+                span(4, digits.len(), None, primary)
+            ]
+        );
+        let keycap = "1\u{FE0F}\u{20E3}";
+        assert_eq!(
+            spans(keycap).as_slice(),
+            &[span(0, keycap.len(), Some(1), fid(2))]
+        );
+
+        // When only the color font maps a text-presentation character, the primary keeps it so
+        // cosmic-text's own fallback can handle it.
+        let covers_only_color =
+            |id: FontId, ch: char| id == fid(2) || (ch.is_ascii() && id == primary);
+        let arrow = "\u{2194}";
+        let spans = compute_run_spans(
+            arrow,
+            0,
+            arrow.len(),
+            primary,
+            &fb,
+            &covers_only_color,
+            &is_color,
+        );
+        assert_eq!(spans.as_slice(), &[span(0, arrow.len(), None, primary)]);
     }
 
     #[test]
@@ -1954,7 +2219,7 @@ mod tests {
         let primary = fid(0);
         let fb = chain(&[1]);
         let covers = |_: FontId, _: char| true;
-        let spans = compute_run_spans("anything", 3, 0, primary, &fb, &covers);
+        let spans = compute_run_spans("anything", 3, 0, primary, &fb, &covers, &|_| false);
         assert!(spans.is_empty());
     }
 }

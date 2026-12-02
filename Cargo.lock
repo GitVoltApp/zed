@@ -7791,6 +7791,7 @@ dependencies = [
  "swash",
  "ttf-parser",
  "unicode-bidi",
+ "unicode-properties",
  "unicode-segmentation",
  "web-sys",
  "wgpu",

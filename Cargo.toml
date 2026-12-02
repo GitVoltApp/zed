@@ -979,6 +979,9 @@ unicase = "2.6"
 unicode-bidi = { version = "0.3.18", default-features = false, features = [
     "hardcoded-data",
 ] }
+unicode-properties = { version = "0.1", default-features = false, features = [
+    "emoji",
+] }
 unicode-script = "0.5.7"
 unicode-segmentation = "1.10"
 unicode-width = "0.2"
