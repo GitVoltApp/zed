@@ -607,7 +607,10 @@ impl<E: Element> Drawable<E> {
             _ => panic!("cannot measure after painting"),
         };
 
-        window.layout_bounds(layout_id).size
+        // The size as laid out, not the span of its snapped edges: a list that measures its first
+        // item at 33.6 device px places the rest 33.6 apart, where rounding to 34 drifted a pixel
+        // every few rows.
+        window.layout_size(layout_id)
     }
 }
 

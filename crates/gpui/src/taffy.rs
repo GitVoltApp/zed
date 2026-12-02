@@ -1,10 +1,7 @@
 use crate::{
     AbsoluteLength, App, Bounds, DefiniteLength, Edges, GridTemplate, Length, Pixels, Point, Size,
     Style, Window, size,
-    util::{
-        ceil_to_device_pixel, round_half_toward_zero, round_stroke_to_device_pixel,
-        round_to_device_pixel,
-    },
+    util::{round_half_toward_zero, round_stroke_to_device_pixel},
 };
 use collections::{FxHashMap, FxHashSet};
 use std::{fmt::Debug, ops::Range};
@@ -127,11 +124,11 @@ impl TaffyLayoutEngine {
         let mut style = style.clone();
         if stretch_width {
             style.size.width =
-                taffy::style::Dimension::length(round_to_device_pixel(size.width.0, scale_factor));
+                taffy::style::Dimension::length(to_layout_unit(size.width.0, scale_factor));
         }
         if stretch_height {
             style.size.height =
-                taffy::style::Dimension::length(round_to_device_pixel(size.height.0, scale_factor));
+                taffy::style::Dimension::length(to_layout_unit(size.height.0, scale_factor));
         }
         self.taffy.set_style(id.0, style).expect(EXPECT_MESSAGE);
     }
@@ -302,10 +299,11 @@ impl TaffyLayoutEngine {
     // Pixel snapping is done in two phases:
     //
     //  1. Pre-layout metric snapping. Before Taffy computes layout, all
-    //     authored absolute lengths are rounded in `to_taffy`. This
-    //     includes borders, padding, gaps, and explicit sizes.
-    //     Custom-measured leaf nodes have their measured sizes rounded up
-    //     to integer device-pixel lengths.
+    //     authored absolute lengths are rounded in `to_taffy`. Padding,
+    //     gaps, and explicit sizes are rounded to the layout unit (1/64
+    //     of a device pixel), as a browser lays out; borders are rounded
+    //     to integer device-pixel widths. Custom-measured leaf nodes have
+    //     their measured sizes rounded up to the layout unit.
     //
     //  2. Post-layout edge snapping. After Taffy resolves the tree, layout
     //     relationships such as flex shares, grid tracks, percentages, and
@@ -346,9 +344,11 @@ impl TaffyLayoutEngine {
     // rounded value so that they remain stable under translation.
     //
     // This gives both closure and translation stability in the case that
-    // all local metrics are integer device-pixel lengths. Pre-layout
-    // rounding covers that in most cases. The exception is metrics
-    // resolved by layout relationships, such as percentages. Outer box
+    // all local metrics are integer device-pixel lengths. Fractional
+    // metrics (a length at a fractional scale factor, or one resolved by
+    // a layout relationship such as a percentage) keep their sub-pixel
+    // part through layout, so a run of them adds up as it would in a
+    // browser instead of accumulating a rounding error per box. Outer box
     // edges will still close globally, and painted border widths are still
     // snapped independently, but the raw content-box origin can carry a
     // 1dp residual into descendants.
@@ -388,6 +388,19 @@ impl TaffyLayoutEngine {
         self.absolute_layout_bounds.insert(id, bounds);
         bounds
     }
+
+    /// The size Taffy computed for this node, before its edges are snapped to device pixels.
+    ///
+    /// Unlike `layout_bounds(id).size`, this is not rounded to whole device pixels, so a caller
+    /// that stacks copies of a measured element (a uniform list) places them at the measured
+    /// pitch instead of drifting by the rounding error on every item.
+    pub fn layout_size(&mut self, id: LayoutId, scale_factor: f32) -> Size<Pixels> {
+        let size = self.taffy.layout(id.into()).expect(EXPECT_MESSAGE).size;
+        Size {
+            width: Pixels(size.width / scale_factor),
+            height: Pixels(size.height / scale_factor),
+        }
+    }
 }
 
 /// A unique identifier for a layout node, generated when requesting a layout from Taffy
@@ -420,8 +433,24 @@ impl From<LayoutId> for NodeId {
     }
 }
 
+// A measured leaf (text) is rounded up to the layout unit, 1/64 of a device pixel, rather than
+// to a whole device pixel: the same text measured again still fits its box, and a column of text
+// lines adds up to what a browser lays out.
 fn snap_measured_size_to_device_pixels(size: Size<Pixels>, scale_factor: f32) -> Size<f32> {
-    size.map(|d| ceil_to_device_pixel(d.0.max(0.0), scale_factor))
+    size.map(|d| (d.0.max(0.0) * scale_factor * LAYOUT_UNITS).ceil() / LAYOUT_UNITS)
+}
+
+/// Subdivisions of a device pixel that layout works in, as Chromium's `LayoutUnit` (1/64 px).
+const LAYOUT_UNITS: f32 = 64.;
+
+/// An authored length in device pixels, at layout precision (1/64 device px).
+///
+/// Rounding each length (a 28 px row, a 10 px padding) to whole device pixels before layout put
+/// every box up to half a device pixel off at a fractional scale such as 1.2, and a list or a
+/// column of rows drifted by that error on every row. Box edges are still snapped to device
+/// pixels after layout, so they stay crisp.
+fn to_layout_unit(logical: f32, scale_factor: f32) -> f32 {
+    (logical * scale_factor * LAYOUT_UNITS).round() / LAYOUT_UNITS
 }
 
 fn border_widths_to_taffy(
@@ -533,7 +562,7 @@ impl ToTaffy<taffy::style::Style> for Style {
 
 impl ToTaffy<f32> for AbsoluteLength {
     fn to_taffy(&self, rem_size: Pixels, scale_factor: f32) -> f32 {
-        round_to_device_pixel(self.to_pixels(rem_size).0, scale_factor)
+        to_layout_unit(self.to_pixels(rem_size).0, scale_factor)
     }
 }
 
