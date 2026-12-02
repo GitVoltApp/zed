@@ -545,8 +545,15 @@ fn paint_line(
         wrap_boundaries,
     );
     window.paint_layer(line_bounds, |window| {
-        let padding_top = (line_height - layout.ascent - layout.descent) / 2.;
-        let baseline_offset = point(px(0.), padding_top + layout.ascent);
+        let baseline_offset = point(
+            px(0.),
+            baseline_y(
+                line_height,
+                layout.ascent,
+                layout.descent,
+                window.scale_factor(),
+            ),
+        );
         let underline_y_offset = underline_y_offset(line_height, layout.ascent, layout.descent);
         let mut decoration_runs = decoration_runs.iter();
         let mut wraps = wrap_boundaries.iter().peekable();
@@ -938,6 +945,24 @@ fn paint_line_background(
     })
 }
 
+/// How far below the top of a `line_height` box a line's baseline goes, the way browsers place
+/// it: in device pixels, with the font's ascent and descent each rounded to a whole pixel and the
+/// half-leading floored (Blink's `FontHeight::AddLeading`).
+///
+/// Centring the unrounded ascent and descent puts the baseline up to a device pixel lower than a
+/// browser does at fractional scale factors (125%, 150%), so text drawn next to a web page or
+/// matching a web design visibly sits low. At a whole scale factor the two agree to within a
+/// device pixel.
+fn baseline_y(line_height: Pixels, ascent: Pixels, descent: Pixels, scale_factor: f32) -> Pixels {
+    if !(scale_factor > 0.) {
+        return (line_height - ascent - descent) / 2. + ascent;
+    }
+    let ascent = (ascent.as_f32() * scale_factor).round();
+    let descent = (descent.as_f32() * scale_factor).round();
+    let half_leading = ((line_height.as_f32() * scale_factor - ascent - descent) / 2.).floor();
+    px((half_leading + ascent) / scale_factor)
+}
+
 fn line_paint_bounds(
     origin: Point<Pixels>,
     layout: &LineLayout,
@@ -1014,6 +1039,22 @@ mod tests {
         Styled, TestAppContext, TextRun, Underline, canvas, font, hsla,
     };
     use std::rc::Rc;
+
+    #[test]
+    fn the_baseline_falls_on_the_device_pixel_a_browser_puts_it_on() {
+        // Ubuntu (ascent 0.932em, descent 0.189em) at 13px in an 18.2px line, as Chromium places it
+        // at each scale factor, in device pixels from the line's top.
+        let (line_height, ascent, descent) = (px(18.2), px(0.932 * 13.), px(0.189 * 13.));
+        let centred = (line_height - ascent - descent) / 2. + ascent;
+        for (scale, browser) in [(1., 14.), (1.2, 16.), (1.25, 17.), (1.5, 20.), (2., 27.)] {
+            let ours = baseline_y(line_height, ascent, descent, scale).as_f32() * scale;
+            assert!((ours - browser).abs() < 1e-3, "at {scale}: {ours}, a browser's {browser}");
+        }
+        // Centring the unrounded metrics put it most of a device pixel lower at 120% (16.7).
+        assert!(centred.as_f32() * 1.2 - 16. > 0.7);
+        // No scale factor to round to: centred.
+        assert_eq!(baseline_y(line_height, ascent, descent, 0.), centred);
+    }
 
     /// Helper: build a ShapedLine from glyph descriptors without the platform text system.
     /// Each glyph is described as (byte_index, x_position).
