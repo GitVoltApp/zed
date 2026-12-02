@@ -34,6 +34,7 @@ raw-window-handle.workspace = true
 smallvec.workspace = true
 swash.workspace = true
 unicode-bidi.workspace = true
+unicode-properties = { version = "0.1", default-features = false, features = ["emoji"] }
 unicode-segmentation.workspace = true
 gpui_util.workspace = true
 
