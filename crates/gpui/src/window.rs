@@ -5314,6 +5314,16 @@ impl Window {
         self.layout_engine = Some(layout_engine);
     }
 
+    /// Obtain the size computed for the given LayoutId, before its edges are snapped to device
+    /// pixels. See `AnyElement::layout_as_root`.
+    pub(crate) fn layout_size(&mut self, layout_id: LayoutId) -> Size<Pixels> {
+        let scale_factor = self.scale_factor();
+        self.layout_engine
+            .as_mut()
+            .unwrap()
+            .layout_size(layout_id, scale_factor)
+    }
+
     /// Obtain the bounds computed for the given LayoutId relative to the window. This method will usually be invoked by
     /// GPUI itself automatically in order to pass your element its `Bounds` automatically.
     ///
