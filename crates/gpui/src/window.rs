@@ -2933,6 +2933,14 @@ impl Window {
         self.rendered_frame.scene.underlines.clone()
     }
 
+    /// Returns the most recently rendered frame's scene: every primitive it draws, sorted by
+    /// draw order, such as the sprites of its glyphs, icons and images, which
+    /// [`Window::painted_quads`] leaves out.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn rendered_scene(&self) -> &Scene {
+        &self.rendered_frame.scene
+    }
+
     /// Set the content size of the window.
     pub fn resize(&mut self, size: Size<Pixels>) {
         self.platform_window.resize(size);
