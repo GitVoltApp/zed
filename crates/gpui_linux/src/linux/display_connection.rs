@@ -1,5 +1,6 @@
 use std::{path::PathBuf, rc::Rc};
 
+use futures::channel::oneshot;
 use gpui::{
     AnyWindowHandle, ClipboardItem, CursorStyle, GraphicalEnvironment, PlatformDisplay,
     PlatformKeyboardLayout, PlatformWindow, WindowParams, WindowingModes,
@@ -172,6 +173,20 @@ impl DisplayConnection {
 
     pub(crate) fn reveal_path(&self, path: PathBuf) {
         dispatch!(self, connection => connection.reveal_path(path), headless => ())
+    }
+
+    /// A token for a program the app starts (`Platform::request_activation_token`). Only
+    /// Wayland has them: on X11, `open_uri` passes none either.
+    pub(crate) fn request_activation_token(&self) -> oneshot::Receiver<Option<String>> {
+        match self {
+            #[cfg(feature = "wayland")]
+            DisplayConnection::Wayland(connection) => connection.request_activation_token(),
+            _ => {
+                let (tx, rx) = oneshot::channel();
+                tx.send(None).ok();
+                rx
+            }
+        }
     }
 
     pub(crate) fn write_to_primary(&self, item: ClipboardItem) {

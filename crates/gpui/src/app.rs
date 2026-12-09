@@ -2029,6 +2029,13 @@ impl App {
         self.platform.open_with_system(path)
     }
 
+    /// Asks the display server for a token that lets a program the app starts itself come to
+    /// the front: pass it to that program as `XDG_ACTIVATION_TOKEN`. Ask while handling the
+    /// input that starts it; the token is for that input. `None` where there's no such token.
+    pub fn request_activation_token(&self) -> oneshot::Receiver<Option<String>> {
+        self.platform.request_activation_token()
+    }
+
     /// Returns whether the user has configured scrollbars to auto-hide at the platform level.
     pub fn should_auto_hide_scrollbars(&self) -> bool {
         self.platform.should_auto_hide_scrollbars()

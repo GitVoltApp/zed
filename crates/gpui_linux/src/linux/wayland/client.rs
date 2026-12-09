@@ -20,8 +20,10 @@ use calloop::{
 use calloop_wayland_source::WaylandSource;
 use collections::HashMap;
 use filedescriptor::Pipe;
+use futures::channel::oneshot;
 use gpui_util::ResultExt as _;
 use http_client::Url;
+use parking_lot::Mutex;
 use smallvec::SmallVec;
 use wayland_backend::client::ObjectId;
 use wayland_backend::protocol::WEnum;
@@ -1429,6 +1431,37 @@ impl WaylandConnection {
         }
     }
 
+    /// A token for a program the app starts, made for the latest press (a click or a key) and
+    /// the window it went to, so the compositor lets that program come to the front.
+    pub(crate) fn request_activation_token(&self) -> oneshot::Receiver<Option<String>> {
+        let (tx, rx) = oneshot::channel();
+        let state = self.0.borrow();
+        let clicked = state.serial_tracker.get(SerialKind::MousePress).as_raw()
+            >= state.serial_tracker.get(SerialKind::KeyPress).as_raw();
+        let (pressed, focused) = if clicked {
+            (SerialKind::MousePress, &state.mouse_focused_window)
+        } else {
+            (SerialKind::KeyPress, &state.keyboard_focused_window)
+        };
+        let window = focused
+            .as_ref()
+            .or(state.keyboard_focused_window.as_ref())
+            .or(state.mouse_focused_window.as_ref());
+        let (Some(activation), Some(window)) = (state.globals.activation.as_ref(), window) else {
+            tx.send(None).ok();
+            return rx;
+        };
+        let token =
+            activation.get_activation_token(&state.globals.qh, TokenRequest(Mutex::new(Some(tx))));
+        let serial = state.serial_tracker.get(pressed);
+        if serial.as_raw() != 0 {
+            token.set_serial(serial.as_raw(), &state.wl_seat);
+        }
+        token.set_surface(&window.surface());
+        token.commit();
+        rx
+    }
+
     pub(crate) fn write_to_primary(&self, item: gpui::ClipboardItem) {
         let mut state = self.0.borrow_mut();
         let (Some(primary_selection_manager), Some(primary_selection)) = (
@@ -1966,6 +1999,29 @@ impl Dispatch<xdg_activation_token_v1::XdgActivationTokenV1, ()> for WaylandClie
         }
 
         token.destroy();
+    }
+}
+
+/// Where a token asked for by `request_activation_token` goes.
+pub(crate) struct TokenRequest(Mutex<Option<oneshot::Sender<Option<String>>>>);
+
+impl Dispatch<xdg_activation_token_v1::XdgActivationTokenV1, TokenRequest>
+    for WaylandClientStatePtr
+{
+    fn event(
+        _: &mut Self,
+        token: &xdg_activation_token_v1::XdgActivationTokenV1,
+        event: <xdg_activation_token_v1::XdgActivationTokenV1 as Proxy>::Event,
+        request: &TokenRequest,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let xdg_activation_token_v1::Event::Done { token: value } = event {
+            if let Some(tx) = request.0.lock().take() {
+                tx.send(Some(value)).ok();
+            }
+            token.destroy();
+        }
     }
 }
 
